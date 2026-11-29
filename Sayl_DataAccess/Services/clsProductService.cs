@@ -139,6 +139,158 @@ END";
         public async Task EnsureInvoiceItemSnapshotSchemaAsync()
             => await _dbContext.Database.ExecuteSqlRawAsync(EnsureInvoiceItemSnapshotSchemaSql);
 
+        // ═══ ترقية الكميات الكسرية (المرحلة 4 — idempotent، دفعة واحدة بلا GO) ═══
+        // الترقية المقابلة للسكربت Upgrade_22_QuantityColumnsDecimal.sql — التعريفان
+        // توأمان يجب أن يبقيا متطابقَين (الأعمدة العشرة نفسها، نفس حواجز INT،
+        // وآلية إسقاط/إعادة الافتراضيات والفهرس وCK بذات الأسماء والتعريفات).
+        // ALTER COLUMN لا يجري على عمود مرتبط بـ DEFAULT أو فهرس أو CHECK —
+        // فتُسقَط حول التحويل وتُعاد بنفس تعريفها (المُلتقَط من sys).
+        // الحارس لكل عمود: system_type_id = TYPE_ID(N'int') — يُحوَّل INT فقط،
+        // فإعادة التشغيل وقاعدة التركيب الجديد (decimal أصلًا) لا تُلمَس،
+        // والقاعدة المقطوعة الترحيل (أعمدة منها decimal) تكتمل على الإقلاع التالي.
+        // الدفعة الواحدة: أسماء متغيرات فريدة لكل جدول، وديناميكيات EXEC كي
+        // تُصرَّف بعد سريان ALTER COLUMN (نمط EnsureCountSchemaSql).
+        public const string EnsureQuantityColumnsDecimalSql = @"
+IF OBJECT_ID(N'dbo.Products', N'U') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.Products') AND name = N'ReorderLevel'
+                 AND system_type_id = TYPE_ID(N'int'))
+BEGIN
+    DECLARE @df sysname, @dfdef nvarchar(max);
+    SELECT @df = dc.name, @dfdef = dc.definition
+    FROM sys.default_constraints dc
+    JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+    WHERE dc.parent_object_id = OBJECT_ID(N'dbo.Products') AND c.name = N'ReorderLevel';
+    IF @df IS NOT NULL EXEC(N'ALTER TABLE dbo.Products DROP CONSTRAINT ' + @df + N';');
+    ALTER TABLE dbo.Products ALTER COLUMN ReorderLevel DECIMAL(10,3) NULL;
+    IF @df IS NOT NULL EXEC(N'ALTER TABLE dbo.Products ADD CONSTRAINT ' + @df + N' DEFAULT ' + @dfdef + N' FOR ReorderLevel;');
+END;
+
+IF OBJECT_ID(N'dbo.Batches', N'U') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.Batches') AND name = N'BatchQuantity'
+                 AND system_type_id = TYPE_ID(N'int'))
+BEGIN
+    ALTER TABLE dbo.Batches ALTER COLUMN BatchQuantity DECIMAL(10,3) NOT NULL;
+END;
+
+IF OBJECT_ID(N'dbo.Inventory', N'U') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Inventory_QuantityAvailable'
+               AND object_id = OBJECT_ID(N'dbo.Inventory'))
+        DROP INDEX IX_Inventory_QuantityAvailable ON dbo.Inventory;
+
+    IF EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.Inventory') AND name = N'QuantityAvailable'
+                 AND system_type_id = TYPE_ID(N'int'))
+    BEGIN
+        DECLARE @dfqa sysname, @dfqadef nvarchar(max);
+        SELECT @dfqa = dc.name, @dfqadef = dc.definition
+        FROM sys.default_constraints dc
+        JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+        WHERE dc.parent_object_id = OBJECT_ID(N'dbo.Inventory') AND c.name = N'QuantityAvailable';
+        IF @dfqa IS NOT NULL EXEC(N'ALTER TABLE dbo.Inventory DROP CONSTRAINT ' + @dfqa + N';');
+        ALTER TABLE dbo.Inventory ALTER COLUMN QuantityAvailable DECIMAL(10,3) NULL;
+        IF @dfqa IS NOT NULL EXEC(N'ALTER TABLE dbo.Inventory ADD CONSTRAINT ' + @dfqa + N' DEFAULT ' + @dfqadef + N' FOR QuantityAvailable;');
+    END;
+
+    IF EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.Inventory') AND name = N'QuantityReserved'
+                 AND system_type_id = TYPE_ID(N'int'))
+    BEGIN
+        DECLARE @dfqr sysname, @dfqrdef nvarchar(max);
+        SELECT @dfqr = dc.name, @dfqrdef = dc.definition
+        FROM sys.default_constraints dc
+        JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+        WHERE dc.parent_object_id = OBJECT_ID(N'dbo.Inventory') AND c.name = N'QuantityReserved';
+        IF @dfqr IS NOT NULL EXEC(N'ALTER TABLE dbo.Inventory DROP CONSTRAINT ' + @dfqr + N';');
+        ALTER TABLE dbo.Inventory ALTER COLUMN QuantityReserved DECIMAL(10,3) NULL;
+        IF @dfqr IS NOT NULL EXEC(N'ALTER TABLE dbo.Inventory ADD CONSTRAINT ' + @dfqr + N' DEFAULT ' + @dfqrdef + N' FOR QuantityReserved;');
+    END;
+
+    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Inventory_QuantityAvailable'
+                   AND object_id = OBJECT_ID(N'dbo.Inventory'))
+        EXEC(N'CREATE INDEX IX_Inventory_QuantityAvailable ON dbo.Inventory(QuantityAvailable)');
+END;
+
+IF OBJECT_ID(N'dbo.InvoiceItems', N'U') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.InvoiceItems') AND name = N'Quantity'
+                 AND system_type_id = TYPE_ID(N'int'))
+BEGIN
+    DECLARE @dfii sysname, @dfiidef nvarchar(max);
+    SELECT @dfii = dc.name, @dfiidef = dc.definition
+    FROM sys.default_constraints dc
+    JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+    WHERE dc.parent_object_id = OBJECT_ID(N'dbo.InvoiceItems') AND c.name = N'Quantity';
+    IF @dfii IS NOT NULL EXEC(N'ALTER TABLE dbo.InvoiceItems DROP CONSTRAINT ' + @dfii + N';');
+    ALTER TABLE dbo.InvoiceItems ALTER COLUMN Quantity DECIMAL(10,3) NOT NULL;
+    IF @dfii IS NOT NULL EXEC(N'ALTER TABLE dbo.InvoiceItems ADD CONSTRAINT ' + @dfii + N' DEFAULT ' + @dfiidef + N' FOR Quantity;');
+END;
+
+IF OBJECT_ID(N'dbo.StockReservations', N'U') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM sys.check_constraints
+               WHERE object_id = OBJECT_ID(N'dbo.CK_StockReservations_Quantity', N'C'))
+        ALTER TABLE dbo.StockReservations DROP CONSTRAINT CK_StockReservations_Quantity;
+
+    IF EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.StockReservations') AND name = N'Quantity'
+                 AND system_type_id = TYPE_ID(N'int'))
+    BEGIN
+        DECLARE @dfsr sysname, @dfsrdef nvarchar(max);
+        SELECT @dfsr = dc.name, @dfsrdef = dc.definition
+        FROM sys.default_constraints dc
+        JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+        WHERE dc.parent_object_id = OBJECT_ID(N'dbo.StockReservations') AND c.name = N'Quantity';
+        IF @dfsr IS NOT NULL EXEC(N'ALTER TABLE dbo.StockReservations DROP CONSTRAINT ' + @dfsr + N';');
+        ALTER TABLE dbo.StockReservations ALTER COLUMN Quantity DECIMAL(10,3) NOT NULL;
+        IF @dfsr IS NOT NULL EXEC(N'ALTER TABLE dbo.StockReservations ADD CONSTRAINT ' + @dfsr + N' DEFAULT ' + @dfsrdef + N' FOR Quantity;');
+    END;
+
+    IF NOT EXISTS (SELECT 1 FROM sys.check_constraints
+                   WHERE object_id = OBJECT_ID(N'dbo.CK_StockReservations_Quantity', N'C'))
+        EXEC(N'ALTER TABLE dbo.StockReservations ADD CONSTRAINT CK_StockReservations_Quantity CHECK (Quantity > 0)');
+END;
+
+IF OBJECT_ID(N'dbo.StockMovements', N'U') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.StockMovements') AND name = N'Quantity'
+                 AND system_type_id = TYPE_ID(N'int'))
+BEGIN
+    ALTER TABLE dbo.StockMovements ALTER COLUMN Quantity DECIMAL(10,3) NOT NULL;
+END;
+
+IF OBJECT_ID(N'dbo.StockCounts', N'U') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.StockCounts') AND name = N'BookQuantity'
+                 AND system_type_id = TYPE_ID(N'int'))
+    BEGIN
+        ALTER TABLE dbo.StockCounts ALTER COLUMN BookQuantity DECIMAL(10,3) NOT NULL;
+    END;
+
+    IF EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.StockCounts') AND name = N'CountedQuantity'
+                 AND system_type_id = TYPE_ID(N'int'))
+    BEGIN
+        ALTER TABLE dbo.StockCounts ALTER COLUMN CountedQuantity DECIMAL(10,3) NULL;
+    END;
+
+    IF EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.StockCounts') AND name = N'BookQuantityAtCount'
+                 AND system_type_id = TYPE_ID(N'int'))
+    BEGIN
+        ALTER TABLE dbo.StockCounts ALTER COLUMN BookQuantityAtCount DECIMAL(10,3) NULL;
+    END;
+END";
+
+        /// <summary>يضمن تحويل أعمدة الكميات العشرة إلى DECIMAL(10,3) على أي قاعدة قائمة
+        /// (إرثية INT أو مقطوعة الترحيل) — يُنادى عند الإقلاع بعد EnsureInvoiceItemSnapshotSchemaAsync
+        /// وقبل أي شيفرة أعمال تلمس الكميات. التوأم التنفيذي لسكربت Upgrade_22.</summary>
+        public async Task EnsureQuantityColumnsDecimalAsync()
+            => await _dbContext.Database.ExecuteSqlRawAsync(EnsureQuantityColumnsDecimalSql);
+
 
         public async Task<List<DtoProduct>> GetProductsListAsync(string search = "", string? type = null, bool includeInactive = false, int take = 0)
         {

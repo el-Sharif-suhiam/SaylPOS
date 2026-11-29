@@ -189,6 +189,12 @@ namespace Sayl.UI
                         productService.EnsureProductUnitsSchemaAsync().GetAwaiter().GetResult();
                         productService.EnsureInvoiceItemSnapshotSchemaAsync().GetAwaiter().GetResult();
 
+                        // أعمدة الكميات العشرة -> DECIMAL(10,3) (Upgrade_22 — idempotent
+                        // كذلك): بلا اعتماد على جدول الوحدات فتُنادى بعد ضمانات المرحلة 3
+                        // وآخرًا قبل أي شيفرة أعمال تلمس الكميات (الإقلاع هو ناشر الترقية
+                        // الوحيد على قاعدة قائمة — المثبّت ينفّذ SaylDB.sql الجديدة فقط).
+                        productService.EnsureQuantityColumnsDecimalAsync().GetAwaiter().GetResult();
+
                         // ساعة المتجر المركزية: المضيف يسجّل توقيته، والطرفي يقرأه —
                         // فشل الساعة حرج (fail-closed): لا يعمل البرنامج إطلاقًا على
                         // الاحتياطي الإرثي (+3) بعد إقلاع ساعة فاشل، لأن حدود اليوم

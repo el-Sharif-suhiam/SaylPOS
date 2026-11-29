@@ -99,6 +99,10 @@ namespace consol_app
                     var productsSvc = Svc<clsProductService>(ws);
                     await productsSvc.EnsureProductUnitsSchemaAsync();
                     await productsSvc.EnsureInvoiceItemSnapshotSchemaAsync();
+                    // أعمدة الكميات العشرة -> DECIMAL(10,3) (Upgrade_22 — idempotent كذلك):
+                    // بلا اعتماد على جدول الوحدات فتُنادى بعد ضمانات المرحلة 3 وآخرًا
+                    // قبل أي شيفرة أعمال تلمس الكميات (نفس ترتيب إقلاع Sayl.UI).
+                    await productsSvc.EnsureQuantityColumnsDecimalAsync();
                     // ساعة المتجر المركزية: فشلها حرج — الهارنس لا يدير دورات تشغيلية
                     // بلا ساعة مركزية صالحة (الحدود اليومية ستُحسب بخطأ). يُطبع الفشل
                     // بوضوح ثم يُجهض الإقلاع بأمان (تنظيف قاعدة الخربشة في finally).

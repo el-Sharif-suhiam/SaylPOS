@@ -34,6 +34,12 @@
    decimal)، والعكس غير آمن.
    Idempotent - إعادة تشغيله بلا ضرر.
    شغّله: sqlcmd -d <قاعدتك> -i Upgrade_22_QuantityColumnsDecimal.sql
+
+   ⚠ توأم تعريفي: هذا السكربت والتعريف داخل الشيفرة
+   clsProductService.EnsureQuantityColumnsDecimalSql نسختان من الترقية
+   نفسها (السكربت للمُثبِّت/DBA، والشيفرة لمسار الإقلاع EnsureQuantityColumnsDecimalAsync)
+   — أي تعديل في أحدهما يجب أن يُطبَّق على الآخر حرفيًا: الأعمدة العشرة
+   نفسها، حواجز INT نفسها، وآلية الافتراضيات/الفهرس/CK بذات الأسماء.
    ============================================================ */
 
 SET QUOTED_IDENTIFIER ON;
