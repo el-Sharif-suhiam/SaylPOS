@@ -40,6 +40,12 @@
    نفسها (السكربت للمُثبِّت/DBA، والشيفرة لمسار الإقلاع EnsureQuantityColumnsDecimalAsync)
    — أي تعديل في أحدهما يجب أن يُطبَّق على الآخر حرفيًا: الأعمدة العشرة
    نفسها، حواجز INT نفسها، وآلية الافتراضيات/الفهرس/CK بذات الأسماء.
+   الإسقاط مشروط بالتحويل في المسارين: الفهرس يُسقَط فقط إن كان أحد
+   عمودي Inventory ما زال INT، والCK فقط إن كان StockReservations.Quantity
+   INT — على قاعدة decimal كاملة لا DDL إطلاقًا. الفرق الوحيد: الشيفرة
+   تُغلِّف الدفعة بمعاملة + قفل تطبيقي sp_getapplock (مالك المعاملة،
+   نمط clsPayrollService) كي تتسلسل الطرفيات المتوازية عند الإقلاع —
+   والسكربت (مسار DBA اليدوي) بلا قفل.
    ============================================================ */
 
 SET QUOTED_IDENTIFIER ON;
@@ -82,10 +88,20 @@ GO
 IF OBJECT_ID(N'dbo.Inventory', N'U') IS NOT NULL
 BEGIN
     -- فهرس الكمية المتاحة (SaylDB.sql) يمنع ALTER COLUMN على عموده —
-    -- يُسقَط قبل التحويل ويُعاد بناءه بعده بنفس التعريف
-    IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Inventory_QuantityAvailable'
-               AND object_id = OBJECT_ID(N'dbo.Inventory'))
-        DROP INDEX IX_Inventory_QuantityAvailable ON dbo.Inventory;
+    -- يُسقَط فقط إن كان أحد العمودين ما زال INT (حواجز ALTER COLUMN)،
+    -- وعلى قاعدة decimal كاملة لا يُمس إطلاقًا (صفر DDL — إعادة التشغيل
+    -- بلا هدم/بناء فهرس في كل مرة)
+    IF EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.Inventory') AND name = N'QuantityAvailable'
+                 AND system_type_id = TYPE_ID(N'int'))
+       OR EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.Inventory') AND name = N'QuantityReserved'
+                 AND system_type_id = TYPE_ID(N'int'))
+    BEGIN
+        IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Inventory_QuantityAvailable'
+                   AND object_id = OBJECT_ID(N'dbo.Inventory'))
+            DROP INDEX IX_Inventory_QuantityAvailable ON dbo.Inventory;
+    END;
 
     IF EXISTS (SELECT 1 FROM sys.columns
                WHERE object_id = OBJECT_ID(N'dbo.Inventory') AND name = N'QuantityAvailable'
@@ -141,20 +157,21 @@ BEGIN
 END;
 GO
 
--- StockReservations: أسيط القيد أولًا — ALTER COLUMN بلا CHECK على العمود
+-- StockReservations: القيد يُسقَط داخل فرع التحويل فقط — ALTER COLUMN بلا
+-- CHECK على العمود، وعلى قاعدة decimal لا يُمس القيد إطلاقًا (صفر DDL)
 IF OBJECT_ID(N'dbo.StockReservations', N'U') IS NOT NULL
 BEGIN
-    IF EXISTS (SELECT 1 FROM sys.check_constraints
-               WHERE object_id = OBJECT_ID(N'dbo.CK_StockReservations_Quantity', N'C'))
-    BEGIN
-        ALTER TABLE dbo.StockReservations DROP CONSTRAINT CK_StockReservations_Quantity;
-        PRINT 'Upgrade_22: dropped CK_StockReservations_Quantity (will recreate)';
-    END;
-
     IF EXISTS (SELECT 1 FROM sys.columns
                WHERE object_id = OBJECT_ID(N'dbo.StockReservations') AND name = N'Quantity'
                  AND system_type_id = TYPE_ID(N'int'))
     BEGIN
+        IF EXISTS (SELECT 1 FROM sys.check_constraints
+                   WHERE object_id = OBJECT_ID(N'dbo.CK_StockReservations_Quantity', N'C'))
+        BEGIN
+            ALTER TABLE dbo.StockReservations DROP CONSTRAINT CK_StockReservations_Quantity;
+            PRINT 'Upgrade_22: dropped CK_StockReservations_Quantity (will recreate)';
+        END;
+
         DECLARE @dfsr sysname, @dfsrdef nvarchar(max);
         SELECT @dfsr = dc.name, @dfsrdef = dc.definition
         FROM sys.default_constraints dc

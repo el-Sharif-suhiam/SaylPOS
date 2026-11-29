@@ -154,7 +154,9 @@ namespace Sayl.UI
         /// SQL أو SQL Browser ما زالا يجهزان (TCP 258 مرتين في سجل الأخطاء)،
         /// لذا يعاد المحاولة حتى 6 مرات قبل الاستسلام.
         /// عند الفشل النهائي: رسالة واضحة ثم الاستمرار — LoginForm يُظهر خطأ
-        /// الاتصال بوضوح، والإقلاع التالي يعيد محاولة الإنشاء تلقائيًا.
+        /// الاتصال بوضوح، والإقلاع التالي يعيد محاولة الإنشاء تلقائيًا. الاستثناء
+        /// الوحيد: فشل ترقية أعمدة الكميات (Upgrade_22) حرج — بعد استنفاد المحاولات
+        /// يُرفض الإقلاع (لا إطلاق برنامج الكميات الكسرية فوق مخطط INT/مقطوع).
         /// </summary>
         private static bool EnsureOwnerSetup()
         {
@@ -169,6 +171,11 @@ namespace Sayl.UI
 
                 for (int attempt = 1; ; attempt++)
                 {
+                    // فشل ترقية أعمدة الكميات فادح (لا إقلاع فوق مخطط INT/مقطوع):
+                    // اللافتة تُرتفع قبل ناداء الترقية وتُخفَض بعد نجاحها فقط — فالمرور
+                    // اللاحق الذي يفشل قبل الترقية لا يزيلها (آخر معلوم للترحيل فشل/مجهول).
+                    bool quantityMigrationAttempted = false;
+
                     try
                     {
                         // ترقية المخطط idempotent قبل أي استعلام مستخدمين (القواعد الأقدم
@@ -193,7 +200,11 @@ namespace Sayl.UI
                         // كذلك): بلا اعتماد على جدول الوحدات فتُنادى بعد ضمانات المرحلة 3
                         // وآخرًا قبل أي شيفرة أعمال تلمس الكميات (الإقلاع هو ناشر الترقية
                         // الوحيد على قاعدة قائمة — المثبّت ينفّذ SaylDB.sql الجديدة فقط).
+                        // فشل هذه الترقية فادح — يُعاد للمحلقة كي تُعاد المحاولة، وعند
+                        // استنفاد المحاولات يُجهض الإقلاع (لا استمرار صامت فوق مخطط غير متوافق).
+                        quantityMigrationAttempted = true;
                         productService.EnsureQuantityColumnsDecimalAsync().GetAwaiter().GetResult();
+                        quantityMigrationAttempted = false; // نجحت — ما بعدها يبقى غير حرج كالسابق
 
                         // ساعة المتجر المركزية: المضيف يسجّل توقيته، والطرفي يقرأه —
                         // فشل الساعة حرج (fail-closed): لا يعمل البرنامج إطلاقًا على
@@ -247,9 +258,30 @@ namespace Sayl.UI
                     }
                     catch (Exception ex)
                     {
-                        LogError("OWNER_SETUP", ex);
+                        LogError(quantityMigrationAttempted ? "QTY_MIGRATION" : "OWNER_SETUP", ex);
                         if (attempt >= 6)
                         {
+                            if (quantityMigrationAttempted)
+                            {
+                                // الترقية الإلزامية فشلت بعد كل المحاولات — رفض الإقلاع:
+                                // برنامج الكميات الكسرية على مخطط INT/مقطوع يُقرِّب الكميات
+                                // صامتًا ويفسد المحاسبي، فالاستمرار غير آمن (لا صمت هنا).
+                                try
+                                {
+                                    MessageBox.Show(
+                                        "فشل ترقية أعمدة الكميات إلى DECIMAL (Upgrade_22) — لن يعمل البرنامج على قاعدة بكميات INT أو ترحيل غير مكتمل.\n" +
+                                        "أصلح المشكلة (الاتصال/الصلاحيات/القاعدة) ثم أعد تشغيل البرنامج.\n" + ex.Message,
+                                        AppLang.T("Common.Title.Error"), MessageBoxButtons.OK, MessageBoxIcon.Error,
+                                        MessageBoxDefaultButton.Button1,
+                                        MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign);
+                                }
+                                catch
+                                {
+                                    // لا شيء أخطر من فشل إظهار رسالة الخطأ نفسها
+                                }
+                                return false; // فشل الترقية حرج — لا استمرار في الإقلاع
+                            }
+
                             // كل المحاولات فشلت — رسالة اتصال صريحة، بلا أي شاشة إنشاء
                             MessageBox.Show(
                                 AppLang.T("Startup.DbNotReady"),

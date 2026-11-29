@@ -374,6 +374,47 @@ VALUES (999002, {seed.ProductId}, N'DEP22', 10, 9, {seed.UserId}, 10);");
         return (indexes, defaults, checks);
     }
 
+    /// <summary>بصمة بنيوية كاملة للترقية: الأعمدة العشرة (نوع/دقة/سلّم/nullable)
+    /// + القيود الخمسة + الفهرس + CK — **بمعرّفات sys object_id**. الإسقاط/إعادة
+    /// أي قيد أو فهرس يُولِّد object_id جديدًا فتختلف البصمة: تطابق البصمة قبل/بعد
+    /// الإقلاع يثبت صفر DDL حرفيًا لا مجرد تطابق النتيجة النهائية.</summary>
+    private static async Task<List<string>> ReadSchemaFingerprintAsync()
+    {
+        await using var cn = new SqlConnection(ScratchConnectionString);
+        await cn.OpenAsync();
+        using var cmd = cn.CreateCommand();
+        cmd.CommandText =
+            "SELECT N'col|' + OBJECT_NAME(object_id) + N'.' + name + N'|' + " +
+            "CAST(system_type_id AS NVARCHAR(10)) + N'|' + CAST(precision AS NVARCHAR(3)) + N'|' + " +
+            "CAST(scale AS NVARCHAR(3)) + N'|' + CAST(is_nullable AS NVARCHAR(1)) " +
+            "FROM sys.columns WHERE " +
+            string.Join(" OR ", KnownColumns.Select(k =>
+                $"(object_id = OBJECT_ID(N'dbo.{k.Table}') AND name = N'{k.Column}')")) + " " +
+            "UNION ALL " +
+            "SELECT N'df|' + dc.name + N'|' + OBJECT_NAME(dc.parent_object_id) + N'.' + " +
+            "COL_NAME(dc.parent_object_id, dc.parent_column_id) + N'|' + CAST(dc.object_id AS NVARCHAR(20)) " +
+            "FROM sys.default_constraints dc " +
+            "JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id " +
+            "WHERE (dc.parent_object_id = OBJECT_ID(N'dbo.Products') AND c.name = N'ReorderLevel') " +
+            "OR (dc.parent_object_id = OBJECT_ID(N'dbo.Inventory') AND c.name IN (N'QuantityAvailable', N'QuantityReserved')) " +
+            "OR (dc.parent_object_id = OBJECT_ID(N'dbo.InvoiceItems') AND c.name = N'Quantity') " +
+            "OR (dc.parent_object_id = OBJECT_ID(N'dbo.StockReservations') AND c.name = N'Quantity') " +
+            "UNION ALL " +
+            "SELECT N'ix|' + name + N'|' + CAST(object_id AS NVARCHAR(20)) " +
+            "FROM sys.indexes WHERE name = N'IX_Inventory_QuantityAvailable' " +
+            "AND object_id = OBJECT_ID(N'dbo.Inventory') " +
+            "UNION ALL " +
+            "SELECT N'ck|' + name + N'|' + CAST(object_id AS NVARCHAR(20)) " +
+            "FROM sys.check_constraints " +
+            "WHERE object_id = OBJECT_ID(N'dbo.CK_StockReservations_Quantity', N'C')";
+        var rows = new List<string>();
+        using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            rows.Add(reader.GetString(0));
+        rows.Sort();
+        return rows;
+    }
+
     /// <summary>إدراج حجز بكمية محددة على فاتورة شراء جديدة — لعزل رفض القيد
     /// عن فهرس التفرّد (فاتورة جديدة = لا صف حجز سابق لها).</summary>
     private static async Task InsertReservationWithQuantityAsync(TestSeed seed, decimal quantity)
@@ -566,6 +607,150 @@ INSERT INTO dbo.StockReservations (InvoiceId, ProductId) VALUES (@iid, {seed.Pro
             Assert.Equal(1, checksAfter);   // بلا تكرار
             Assert.Equal(reorderBefore, await ReadScalarAsync(
                 $"SELECT CAST(ReorderLevel AS DECIMAL(10,3)) AS Value FROM dbo.Products WHERE {RowFilter("Products", seed)}"));
+        }
+        finally
+        {
+            SafeDropScratchDatabase();
+        }
+    }
+
+    // ═══ 4) قاعدة decimal بلا أي churn: الإقلاع صفر DDL حرفيًا (object_id ثابتة) ═══
+
+    [Fact]
+    public async Task AlreadyUpgradedDb_NoDdlExecuted()
+    {
+        SafeDropScratchDatabase();
+        try
+        {
+            TestSeed seed = BuildLegacyDatabase();
+            InsertKnownLegacyRows(seed);
+            Assert.Equal(10, await DecimalColumnCountAsync());
+
+            // بصمة قبل الإقلاع: 10 أعمدة + 5 افتراضيات + الفهرس + CK بمعرّفاتها
+            var before = await ReadSchemaFingerprintAsync();
+            Assert.Equal(10, before.Count(s => s.StartsWith("col|", StringComparison.Ordinal)));
+            Assert.Equal(5, before.Count(s => s.StartsWith("df|", StringComparison.Ordinal)));
+            Assert.Equal(1, before.Count(s => s.StartsWith("ix|", StringComparison.Ordinal)));
+            Assert.Equal(1, before.Count(s => s.StartsWith("ck|", StringComparison.Ordinal)));
+
+            await RunBootEnsureAsync();
+
+            // تطابق البصمة حرفيًا: object_id واحد للفهرس/القيود = لم تُسقَط ولا
+            // أُعيد بناؤها — صفر DDL (الإسقاط/الإعادة كانا يتولدان معرّفات جديدة).
+            var after = await ReadSchemaFingerprintAsync();
+            Assert.Equal(before, after);
+
+            // الافتراضي والقيد ما زالا وظيفيين (واقيان لا مجرد موجودين)
+            await InsertReservationDefaultQuantityAsync(seed);
+            Assert.Equal(1.000m, await ReadScalarAsync(
+                "SELECT CAST(Quantity AS DECIMAL(10,3)) AS Value FROM dbo.StockReservations " +
+                "WHERE ReservationId = (SELECT MAX(ReservationId) FROM dbo.StockReservations)"));
+            await Assert.ThrowsAnyAsync<SqlException>(() => InsertReservationWithQuantityAsync(seed, 0m));
+            _ = seed;
+        }
+        finally
+        {
+            SafeDropScratchDatabase();
+        }
+    }
+
+    // ═══ 5) طرفيات متوازية على قاعدة مشتركة: القفل يُسلسِل وكلها تنجح ═══
+
+    [Fact]
+    public async Task ConcurrentMigration_MultipleTerminals_AllSucceed_NoDuplicateWork()
+    {
+        SafeDropScratchDatabase();
+        try
+        {
+            TestSeed seed = BuildLegacyDatabase();
+            RevertQuantityColumnsToInt();
+            InsertKnownLegacyRows(seed);
+
+            // ثلاث طرفيات متوازية، سياق مستقل لكل واحدة على القاعدة الإرثية نفسها —
+            // نمط إقلاع شبكة حقيقي: الأولى تحوّل، والباقيان ينتظران القفل ثم يجريان
+            // الحواجز فيجدانها مستوفاة (لا-عملية، لا أخطاء، لا تحويل مزدوج).
+            var errors = new string?[3];
+            var tasks = Enumerable.Range(0, 3).Select(async i =>
+            {
+                try
+                {
+                    var options = new DbContextOptionsBuilder<SaylDbContext>()
+                        .UseSqlServer(ScratchConnectionString)
+                        .Options;
+                    await using var db = new SaylDbContext(options);
+                    await new clsProductService(db).EnsureQuantityColumnsDecimalAsync();
+                }
+                catch (Exception ex)
+                {
+                    errors[i] = $"{ex.GetType().Name}: {ex.Message}";
+                }
+            }).ToArray();
+            await Task.WhenAll(tasks);
+            Assert.All(errors, e => Assert.Null(e));
+
+            // النتيجة النهائية: تحويل فعّال واحد — كل شيء decimal والمحيط قائم
+            Assert.Equal(10, await DecimalColumnCountAsync());
+            var (indexes, defaults, checks) = await ReadStructureCountsAsync();
+            Assert.Equal(1, indexes);
+            Assert.Equal(5, defaults);
+            Assert.Equal(1, checks);
+
+            // البيانات محفوظة والقيد وظيفي بعد التسلسل
+            foreach (var (table, column, expected) in KnownColumns)
+            {
+                decimal actual = await ReadScalarAsync(
+                    $"SELECT CAST({column} AS DECIMAL(10,3)) AS Value FROM dbo.{table} " +
+                    $"WHERE {RowFilter(table, seed)}");
+                Assert.Equal(expected, actual);
+            }
+            await Assert.ThrowsAnyAsync<SqlException>(() => InsertReservationWithQuantityAsync(seed, 0m));
+        }
+        finally
+        {
+            SafeDropScratchDatabase();
+        }
+    }
+
+    // ═══ 6) فشل حقيقي: يُرمى (فالإقلاع يُجهض سياسةً)، يتراجع كليًا، ويُعاد أمنًا ═══
+    // سياسة الإقلاع (فشل الترقية ⇒ لا بدء) تنفذ في Program.cs المقترنة بـWinForms —
+    // غير قابلة لاختبار وحدة. جذرها قرار واحد: EnsureQuantityColumnsDecimalAsync
+    // يرمي ⇒ إجهض. هنا يُثبت جذر القرار على مستوى الخدمة: فشل التحويل يُرمى بصوت
+    // عالٍ، يتراجع كليًا (لا مخطط مقطوع)، ويُعاد بنجاح بعد إزالة العائق (retry-safe).
+
+    [Fact]
+    public async Task MigrationFailure_ThrowsRollsBackAtomically_AndRecoversAfterObstructionRemoved()
+    {
+        SafeDropScratchDatabase();
+        try
+        {
+            TestSeed seed = BuildLegacyDatabase();
+            RevertQuantityColumnsToInt();
+            InsertKnownLegacyRows(seed);
+
+            // عائق حقيقي: عرض SCHEMABINDING على عمود العرضة يحجب ALTER COLUMN
+            // (Msg 5074: «العنصر معتمد على العمود») — فشل ترحيل حقيقي لا مُصطنَع
+            ExecuteBatches(@"
+CREATE VIEW dbo.v_QCFailObstruction WITH SCHEMABINDING
+AS SELECT QuantityAvailable FROM dbo.Inventory;");
+
+            // الفشل يُرمى (سياسة الإقلاع الجديدة تعتبره فادحًا وتُجهض) — لا صمت
+            await Assert.ThrowsAnyAsync<SqlException>(() => RunBootEnsureAsync());
+
+            // التراجع كليًا: ما تحوّل قبل الجدول الفاشل (Products/Batches) عاد INT —
+            // لا مخطط مقطوع يُهجَر البرنامج فوقه
+            Assert.Equal(0, await DecimalColumnCountAsync());
+
+            // retry-safe: بعد إزالة العائق يعيد المحاولة فيكتمل كاملًا
+            ExecuteBatches("DROP VIEW dbo.v_QCFailObstruction;");
+            await RunBootEnsureAsync();
+            Assert.Equal(10, await DecimalColumnCountAsync());
+            var (indexes, defaults, checks) = await ReadStructureCountsAsync();
+            Assert.Equal(1, indexes);
+            Assert.Equal(5, defaults);
+            Assert.Equal(1, checks);
+            Assert.Equal(5m, await ReadScalarAsync(
+                $"SELECT CAST(Quantity AS DECIMAL(10,3)) AS Value FROM dbo.StockReservations WHERE {RowFilter("StockReservations", seed)}"));
+            _ = seed;
         }
         finally
         {

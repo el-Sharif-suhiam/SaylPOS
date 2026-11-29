@@ -102,7 +102,18 @@ namespace consol_app
                     // أعمدة الكميات العشرة -> DECIMAL(10,3) (Upgrade_22 — idempotent كذلك):
                     // بلا اعتماد على جدول الوحدات فتُنادى بعد ضمانات المرحلة 3 وآخرًا
                     // قبل أي شيفرة أعمال تلمس الكميات (نفس ترتيب إقلاع Sayl.UI).
-                    await productsSvc.EnsureQuantityColumnsDecimalAsync();
+                    // فشل الترقية فادح: إجهض بصوت عالٍ ولا إقلاع فوق مخطط INT/مقطوع —
+                    // return داخل try يجعل finally يُنظِّف قاعدة الخربشة كالسابق.
+                    try
+                    {
+                        await productsSvc.EnsureQuantityColumnsDecimalAsync();
+                    }
+                    catch (Exception qtyEx)
+                    {
+                        Console.WriteLine($"⛔ QUANTITY MIGRATION (Upgrade_22): فشل تحويل أعمدة الكميات إلى DECIMAL — إجهض الإقلاع.\n   {qtyEx.Message}");
+                        Environment.ExitCode = 1;
+                        return;
+                    }
                     // ساعة المتجر المركزية: فشلها حرج — الهارنس لا يدير دورات تشغيلية
                     // بلا ساعة مركزية صالحة (الحدود اليومية ستُحسب بخطأ). يُطبع الفشل
                     // بوضوح ثم يُجهض الإقلاع بأمان (تنظيف قاعدة الخربشة في finally).

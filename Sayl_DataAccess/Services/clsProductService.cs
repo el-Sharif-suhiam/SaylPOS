@@ -2,6 +2,7 @@ using Common.DTOs;
 using Common.Results;
 using Common.Utils;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Sayl.Core.Data;
 using Sayl.Core.Models;
 
@@ -145,6 +146,10 @@ END";
         // وآلية إسقاط/إعادة الافتراضيات والفهرس وCK بذات الأسماء والتعريفات).
         // ALTER COLUMN لا يجري على عمود مرتبط بـ DEFAULT أو فهرس أو CHECK —
         // فتُسقَط حول التحويل وتُعاد بنفس تعريفها (المُلتقَط من sys).
+        // الإسقاط مشروط بالتحويل نفسه: الفهرس يُسقَط فقط إن كان أحد عمودي
+        // Inventory ما زال INT، والCK فقط إن كان StockReservations.Quantity
+        // INT — على قاعدة decimal كاملة الترقية صفر DDL (حواجز SELECT فقط)،
+        // فلا هدم/بناء فهرس وقيد في كل إقلاع طرفية على قاعدة مشتركة.
         // الحارس لكل عمود: system_type_id = TYPE_ID(N'int') — يُحوَّل INT فقط،
         // فإعادة التشغيل وقاعدة التركيب الجديد (decimal أصلًا) لا تُلمَس،
         // والقاعدة المقطوعة الترحيل (أعمدة منها decimal) تكتمل على الإقلاع التالي.
@@ -176,9 +181,20 @@ END;
 
 IF OBJECT_ID(N'dbo.Inventory', N'U') IS NOT NULL
 BEGIN
-    IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Inventory_QuantityAvailable'
-               AND object_id = OBJECT_ID(N'dbo.Inventory'))
-        DROP INDEX IX_Inventory_QuantityAvailable ON dbo.Inventory;
+    -- الفهرس يُسقَط فقط إن كان أحد العمودين ما زال INT (ALTER COLUMN لا يجري
+    -- على عمود مفهرس) — على قاعدة decimal كاملة لا يُمس الفهرس إطلاقًا
+    -- (صفر DDL: حواجز SELECT فقط)، فلا هدم/بناء فهرس في كل إقلاع طرفية.
+    IF EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.Inventory') AND name = N'QuantityAvailable'
+                 AND system_type_id = TYPE_ID(N'int'))
+       OR EXISTS (SELECT 1 FROM sys.columns
+               WHERE object_id = OBJECT_ID(N'dbo.Inventory') AND name = N'QuantityReserved'
+                 AND system_type_id = TYPE_ID(N'int'))
+    BEGIN
+        IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Inventory_QuantityAvailable'
+                   AND object_id = OBJECT_ID(N'dbo.Inventory'))
+            DROP INDEX IX_Inventory_QuantityAvailable ON dbo.Inventory;
+    END;
 
     IF EXISTS (SELECT 1 FROM sys.columns
                WHERE object_id = OBJECT_ID(N'dbo.Inventory') AND name = N'QuantityAvailable'
@@ -230,14 +246,17 @@ END;
 
 IF OBJECT_ID(N'dbo.StockReservations', N'U') IS NOT NULL
 BEGIN
-    IF EXISTS (SELECT 1 FROM sys.check_constraints
-               WHERE object_id = OBJECT_ID(N'dbo.CK_StockReservations_Quantity', N'C'))
-        ALTER TABLE dbo.StockReservations DROP CONSTRAINT CK_StockReservations_Quantity;
-
     IF EXISTS (SELECT 1 FROM sys.columns
                WHERE object_id = OBJECT_ID(N'dbo.StockReservations') AND name = N'Quantity'
                  AND system_type_id = TYPE_ID(N'int'))
     BEGIN
+        -- القيد يُسقَط داخل فرع التحويل فقط (ALTER COLUMN لا يجري مع CHECK على
+        -- العمود) — على قاعدة decimal لا يُمس القيد إطلاقًا، فلا إسقاط/إعادة
+        -- قيد في كل إقلاع (الإعادة أسفلها بحارس IF NOT EXISTS كما كان).
+        IF EXISTS (SELECT 1 FROM sys.check_constraints
+                   WHERE object_id = OBJECT_ID(N'dbo.CK_StockReservations_Quantity', N'C'))
+            ALTER TABLE dbo.StockReservations DROP CONSTRAINT CK_StockReservations_Quantity;
+
         DECLARE @dfsr sysname, @dfsrdef nvarchar(max);
         SELECT @dfsr = dc.name, @dfsrdef = dc.definition
         FROM sys.default_constraints dc
@@ -289,7 +308,47 @@ END";
         /// (إرثية INT أو مقطوعة الترحيل) — يُنادى عند الإقلاع بعد EnsureInvoiceItemSnapshotSchemaAsync
         /// وقبل أي شيفرة أعمال تلمس الكميات. التوأم التنفيذي لسكربت Upgrade_22.</summary>
         public async Task EnsureQuantityColumnsDecimalAsync()
-            => await _dbContext.Database.ExecuteSqlRawAsync(EnsureQuantityColumnsDecimalSql);
+        {
+            // التزامن: كل طرفية على الشبكة تنادى هذه عند إقلاعها — قفل تطبيقي مسمّى
+            // (sp_getapplock Exclusive، نمط clsPayrollService) بمالك المعاملة داخل
+            // BeginTransaction على اتصال السياق نفسه: مالك-معاملة لا جلسة لأن القفل
+            // ينطلق تلقائيًا عند الالتزام/التراجع حتى مع سقوط الاتصال (لا تسريب)،
+            // وDDL الترقية كلها يتراجع كليًا عند أي فشل (لا مخطط مقطوع). الطرفية
+            // الثانية تنتظر القفل ثم تجري الدفعة فتجد الحواجز مستوفاة (لا-عملية).
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync();
+
+            var lockConn = (Microsoft.Data.SqlClient.SqlConnection)_dbContext.Database.GetDbConnection();
+            int lockResult;
+            using (var cmd = lockConn.CreateCommand())
+            {
+                cmd.Transaction = (Microsoft.Data.SqlClient.SqlTransaction)_dbContext.Database.CurrentTransaction!.GetDbTransaction();
+                cmd.CommandText = "DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource = N'Upgrade22QuantityColumns', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 60000; SELECT @r";
+                lockResult = (int)(await cmd.ExecuteScalarAsync())!;
+            }
+
+            if (lockResult < 0)
+            {
+                // مهلة القفل (60 ثانية كافية لتحويل طاولة كبيرة على طرفية واحدة):
+                // فشل يُعاد للمستدعي — حلقة الإقلاع تعيد المحاولة، والفائز بالقفل
+                // يكون أتمّ التحويل فتعيد المحاولة الحواجز المستوفاة (لا-عملية).
+                await transaction.RollbackAsync();
+                throw new InvalidOperationException(
+                    "Upgrade_22: تعذّر قسط قفل ترقية أعمدة الكميات (طرفية أخرى قيد التحويل) — أعد المحاولة.");
+            }
+
+            try
+            {
+                // حواجز الوجود/النوع داخل الدفعة تُجرى بعد القسط على القفل — لا سباق
+                // تحويل مزدوج بين طرفيتين متوازيتين على قاعدة مشتركة.
+                await _dbContext.Database.ExecuteSqlRawAsync(EnsureQuantityColumnsDecimalSql);
+                await transaction.CommitAsync();
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                throw; // فشل ترقية حقيقي يتراجع كليًا ثم يُرمى — لا إقلاع فوق مخطط مقطوع
+            }
+        }
 
 
         public async Task<List<DtoProduct>> GetProductsListAsync(string search = "", string? type = null, bool includeInactive = false, int take = 0)
