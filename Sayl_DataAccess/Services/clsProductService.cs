@@ -937,29 +937,49 @@ END";
 
             if (!string.IsNullOrWhiteSpace(dtoProduct.Unit))
             {
-                bool unitChanged = product.Unit != dtoProduct.Unit;
-                product.Unit = dtoProduct.Unit;
+                string newUnitName = dtoProduct.Unit.Trim();
+                bool nameChanged = product.Unit != newUnitName;
 
-                // المرحلة 3 (تكوين فقط): صف الأساس مرآة لـ Unit — إعادة تسمية الصف
-                // القائم فقط، لا إنشاء بديل (التكوين تُدار عند الإضافة/الترحيل).
-                if (unitChanged)
+                if (nameChanged)
                 {
+                    // حماية التاريخ (تكملة المرحلة 6): إعادة تسمية وحدة الأساس بعد
+                    // وجود فواتير/مخزون لهذا المنتج تُعيد كتابة معنى الكميات المخزنة
+                    // وعرضها (InvoiceItems بوحدة الأساس لا تحمل لقطة — DisplayUnitName
+                    // يُشتق من Product.Unit الحالي) فيُرفض التغيير. منتج بلا تاريخ
+                    // وبلا مخزون يبقى حرّ التسمية (المرآة تُدار هنا حصرًا).
+                    bool hasHistoryOrStock =
+                        await _dbContext.InvoiceItems.AnyAsync(ii => ii.ProductId == product.ProductId)
+                        || await _dbContext.Batches.AnyAsync(b => b.ProductId == product.ProductId)
+                        || await _dbContext.StockMovements.AnyAsync(sm => sm.ProductId == product.ProductId)
+                        || await _dbContext.StockCounts.AnyAsync(sc => sc.ProductId == product.ProductId)
+                        || await _dbContext.StockReservations.AnyAsync(sr => sr.ProductId == product.ProductId)
+                        || await _dbContext.Inventories.AnyAsync(i => i.ProductId == product.ProductId
+                            && ((i.QuantityAvailable ?? 0m) != 0m || (i.QuantityReserved ?? 0m) != 0m));
+                    if (hasHistoryOrStock)
+                        return Result.Fail(
+                            $"لا يمكن تغيير وحدة الأساس من «{product.Unit}» إلى «{newUnitName}» — " +
+                            "هذا المنتج له فواتير أو مخزون مسجَّل بوحدة الأساس، وإعادة التسمية تُغيّر معنى " +
+                            "الكميات المخزنة وعرضها التاريخي. يمكنك إضافة وحدة بديلة بالاسم الجديد أو إنشاء منتج جديد.");
+
+                    // المرحلة 3 (تكوين فقط): صف الأساس مرآة لـ Unit — إعادة تسمية الصف
+                    // القائم فقط، لا إنشاء بديل (التكوين تُدار عند الإضافة/الترحيل).
                     var baseUnit = await _dbContext.ProductUnits
                         .FirstOrDefaultAsync(u => u.ProductId == product.ProductId && u.IsBase);
-                    if (baseUnit != null && baseUnit.Name != dtoProduct.Unit)
+                    if (baseUnit != null && baseUnit.Name != newUnitName)
                     {
                         // تفرّد (المنتج، الاسم) شامل الصفوف غير النشطة — تعارض الاسم
                         // مع وحدة بديلة (حتى المعطلة) يُرفض برسالة ودّية لا استثناء
-                        string newName = dtoProduct.Unit.Trim();
                         bool nameTaken = await _dbContext.ProductUnits
                             .AnyAsync(u => u.ProductId == product.ProductId
                                         && u.ProductUnitId != baseUnit.ProductUnitId
-                                        && u.Name == newName);
+                                        && u.Name == newUnitName);
                         if (nameTaken)
-                            return Result.Fail($"لا يمكن تسمية وحدة الأساس «{newName}» — الاسم مستخدم بوحدة أخرى لهذا المنتج.");
+                            return Result.Fail($"لا يمكن تسمية وحدة الأساس «{newUnitName}» — الاسم مستخدم بوحدة أخرى لهذا المنتج.");
 
-                        baseUnit.Name = newName;
+                        baseUnit.Name = newUnitName;
                     }
+
+                    product.Unit = newUnitName;
                 }
             }
 

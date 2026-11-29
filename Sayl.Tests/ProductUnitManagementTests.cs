@@ -97,6 +97,21 @@ public class ProductUnitManagementTests
         return r.Data;
     }
 
+    /// <summary>بيع بوحدة الأساس — سطر الفاتورة بلا لقطة (UnitName null بالتصميم).</summary>
+    private async Task<int> BaseSaleAsync(TestSeed seed, int productId, decimal qty)
+    {
+        await using var db = _fx.CreateContext();
+        var r = await new clsCheckoutService(db).ProcessCheckoutAsync(new DtoCheckoutRequest
+        {
+            CustomerId = seed.CustomerId,
+            UserId = seed.UserId,
+            Items = { new DtoCheckoutItem { ProductId = productId, ProductName = "x", Quantity = qty } },
+            Payment = new DtoPaymentInfo { Amount = 20m * qty, Method = "cash" }
+        });
+        Assert.True(r.IsSuccess, r.Message);
+        return r.Data;
+    }
+
     private async Task<decimal> AvailableAsync(int productId)
     {
         await using var db = _fx.CreateContext();
@@ -419,6 +434,163 @@ public class ProductUnitManagementTests
     }
 
     // ══ 7) الحذف: غير مرجعية يُحذف فعليًا — ومرجعية يُرفض ويُوجَّه للتعطيل ══
+
+    /// <summary>منتج له بيع مكتمل بوحدة الأساس (سطر InvoiceItems بلا لقطة —
+    /// UnitName null بالتصميم): إعادة تسمية الأساس مرفوضة برسالة ودّية،
+    /// والمنتج وصف الأساس سليمان، والعرض التاريخي للفاتورة يبقى بالاسم الأصلي —
+    /// إثبات أن إعادة التسمية لا تستطيع تغيير معنى/عرض السجلات المخزنة.</summary>
+    [Fact]
+    public async Task RenameBase_WithBaseUnitSale_Refused_HistoricalDisplayUnchanged()
+    {
+        string marker = $"pu6d-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int productId = await SeedProductWithUnitAsync(seed, "تاريخ", "كغم");
+        await ReceiveAsync(seed, productId, 10m, $"B-{marker}");
+        int saleId = await BaseSaleAsync(seed, productId, 5m);
+
+        // سطر البيع بوحدة الأساس بلا لقطة (UnitName null) — بالتصميم
+        await using (var db = _fx.CreateContext())
+        {
+            var line = await db.InvoiceItems.AsNoTracking().SingleAsync(i => i.InvoiceId == saleId);
+            Assert.Null(line.UnitName);
+        }
+
+        // إعادة تسمية الأساس → مرفوضة برسالة ودّية توضح التاريخ وتقترح بديلًا
+        await using (var db = _fx.CreateContext())
+        {
+            var r = await new clsProductService(db).UpdateProductAsync(new Common.DTOs.DtoProduct
+            {
+                ProductId = productId,
+                Unit = "غرام"
+            }, seed.UserId);
+            Assert.False(r.IsSuccess);
+            Assert.Contains("وحدة الأساس", r.Message);
+            Assert.Contains("غرام", r.Message);
+        }
+
+        // لا مسّ: المنتج وصف الأساس بالاسم الأصلي
+        await using (var verify = _fx.CreateContext())
+        {
+            var product = await verify.Products.AsNoTracking().SingleAsync(p => p.ProductId == productId);
+            Assert.Equal("كغم", product.Unit);
+            var baseRow = await verify.ProductUnits.AsNoTracking().SingleAsync(u => u.ProductId == productId && u.IsBase);
+            Assert.Equal("كغم", baseRow.Name);
+        }
+
+        // العرض التاريخي سليم: DisplayUnitName (للطباعة وللعرض) يبقى «كغم» الأصلية
+        await using var printDb = _fx.CreateContext();
+        var invoiceService = new clsInvoiceService(printDb);
+        var forPrint = await invoiceService.GetInvoiceForPrintAsync(saleId);
+        Assert.True(forPrint.IsSuccess, forPrint.Message);
+        Assert.Equal("كغم", Assert.Single(forPrint.Data!.Items).DisplayUnitName);
+        var byId = await invoiceService.GetInvoiceByIdAsync(saleId);
+        Assert.True(byId.IsSuccess, byId.Message);
+        Assert.Equal("كغم", Assert.Single(byId.Data!.Items).DisplayUnitName);
+    }
+
+    /// <summary>منتج له مخزون (دفعة + مخزون) بلا أي معاملات: إعادة تسمية
+    /// الأساس مرفوضة — المخزون دفتري بتاريخ يُعاد تفسيره بالتسمية الجديدة.</summary>
+    [Fact]
+    public async Task RenameBase_WithStockNoTransactions_Refused()
+    {
+        string marker = $"pu6e-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int productId = await SeedProductWithUnitAsync(seed, "مخزون", "لتر");
+
+        await ReceiveAsync(seed, productId, 7m, $"B-{marker}");
+        Assert.Equal(7m, await AvailableAsync(productId));
+
+        await using var db = _fx.CreateContext();
+        var r = await new clsProductService(db).UpdateProductAsync(new Common.DTOs.DtoProduct
+        {
+            ProductId = productId,
+            Unit = "مل"
+        }, seed.UserId);
+        Assert.False(r.IsSuccess);
+        Assert.Contains("وحدة الأساس", r.Message);
+
+        await using var verify = _fx.CreateContext();
+        var product = await verify.Products.AsNoTracking().SingleAsync(p => p.ProductId == productId);
+        Assert.Equal("لتر", product.Unit);
+        var baseRow = await verify.ProductUnits.AsNoTracking().SingleAsync(u => u.ProductId == productId && u.IsBase);
+        Assert.Equal("لتر", baseRow.Name);
+    }
+
+    /// <summary>منتج بلا أي تاريخ ولا مخزون: إعادة تسمية الأساس تنجح وتمرّ
+    /// المرآة، وفاتورة لاحقة (بعد توريد) تعرض الوحدة الجديدة — لا صفوف
+    /// تاريخية قائمة كي تتأثر.</summary>
+    [Fact]
+    public async Task RenameBase_NoHistoryNoStock_Succeeds_NewInvoiceShowsNewUnit()
+    {
+        string marker = $"pu6f-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int productId = await SeedProductWithUnitAsync(seed, "حر", "حبة");
+
+        // التسمية الحرة تنجح — لا فواتير ولا دفعات ولا مخزون
+        await using (var db = _fx.CreateContext())
+        {
+            var r = await new clsProductService(db).UpdateProductAsync(new Common.DTOs.DtoProduct
+            {
+                ProductId = productId,
+                Unit = "علبة"
+            }, seed.UserId);
+            Assert.True(r.IsSuccess, r.Message);
+        }
+
+        await using (var verify = _fx.CreateContext())
+        {
+            var product = await verify.Products.AsNoTracking().SingleAsync(p => p.ProductId == productId);
+            Assert.Equal("علبة", product.Unit);
+            var baseRow = await verify.ProductUnits.AsNoTracking().SingleAsync(u => u.ProductId == productId && u.IsBase);
+            Assert.Equal("علبة", baseRow.Name);
+        }
+
+        // فاتورة لاحقة (بوحدة الأساس) تعرض الوحدة الجديدة
+        await ReceiveAsync(seed, productId, 6m, $"B-{marker}");
+        int saleId = await BaseSaleAsync(seed, productId, 2m);
+        await using var printDb = _fx.CreateContext();
+        var forPrint = await new clsInvoiceService(printDb).GetInvoiceForPrintAsync(saleId);
+        Assert.True(forPrint.IsSuccess, forPrint.Message);
+        var line = Assert.Single(forPrint.Data!.Items);
+        Assert.Null(line.UnitName);
+        Assert.Equal("علبة", line.DisplayUnitName);
+    }
+
+    /// <summary>منتج حُر من التاريخ: الحاجزان يتعايشان — التسمية باسم وحدة
+    /// بديلة تُرفض بحاجز التعارض (لا بحاجز التاريخ)، والاسم الحر يمر.</summary>
+    [Fact]
+    public async Task RenameBase_CollisionOnHistoryFreeProduct_StillRefused()
+    {
+        string marker = $"pu6g-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int productId = await SeedProductWithUnitAsync(seed, "تعارض", "حبة");
+
+        await using (var db = _fx.CreateContext())
+        {
+            var add = await new clsProductService(db).AddProductUnitAsync(
+                productId, "كرتون", 12m, actorUserId: seed.UserId);
+            Assert.True(add.IsSuccess, add.Message);
+        }
+
+        // بلا تاريخ ولا مخزون — الرفض من حاجز التعارض حصرًا (رسالته مميزة)
+        await using (var db = _fx.CreateContext())
+        {
+            var r = await new clsProductService(db).UpdateProductAsync(new Common.DTOs.DtoProduct
+            {
+                ProductId = productId,
+                Unit = "كرتون"
+            }, seed.UserId);
+            Assert.False(r.IsSuccess);
+            Assert.Contains("كرتون", r.Message);
+            Assert.Contains("مستخدم بوحدة أخرى", r.Message);
+            Assert.DoesNotContain("فواتير أو مخزون", r.Message);
+        }
+
+        // ولا مسّ للصفوف
+        await using var verify = _fx.CreateContext();
+        var product = await verify.Products.AsNoTracking().SingleAsync(p => p.ProductId == productId);
+        Assert.Equal("حبة", product.Unit);
+    }
 
     [Fact]
     public async Task Delete_UnreferencedSucceeds_ReferencedRefused_PointedToDeactivation()
