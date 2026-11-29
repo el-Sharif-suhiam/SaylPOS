@@ -119,27 +119,15 @@ namespace Sayl.Core.Services
                 return Result<int>.Fail("الفاتورة الأصلية تعود لسنة مالية مغلقة — لا يمكن إنشاء مرتجع مباشر عليها. سجّل تسوية بالفترة الحالية عبر قيد محاسبي معتمد.");
 
             var alreadyReturned = await GetReturnedQuantitiesAsync(originalInvoice.InvoiceId, enInvoicesType.customer_return);
-            // إرجاع الأساس على فاتورة مختلطة الوحدات: سعة الأساس المتبقية تُخصم منها
-            // المرتجعات الأساسية السابقة فقط (سطور المرتجع بلا لقطة) — مرتجعات
-            // اللقطة لا تلمس سعة الأساس (وحدتان منفصلتان على سطور مختلفة)
-            var alreadyReturnedBase = await GetReturnedBaseQuantitiesAsync(originalInvoice.InvoiceId, enInvoicesType.customer_return);
-            var baseCapacityUsed = new Dictionary<int, decimal>();
 
             // ══ المرحلة 5: وحدة الإرجاع = لقطة السطر الأصلي — لا قراءة من
-            // ProductUnits الحالية أبدًا. التحويل مرة واحدة لكل سطر هنا ثم
-            // الكل بعد ذلك بالوحدة الأساس (الحدود، التوزيع، الاسترداد).
-            foreach (var item in request.Items)
-            {
-                var unitCheck = ValidateReturnUnitAgainstOriginal(
-                    item,
-                    originalInvoice.InvoiceItems.Where(ii => ii.ProductId == item.ProductId).ToList(),
-                    alreadyReturnedBase.GetValueOrDefault(item.ProductId),
-                    baseCapacityUsed);
-                if (!unitCheck.IsSuccess)
-                    return Result<int>.Fail(unitCheck.Message);
-
-                item.Quantity = unitCheck.Data;
-            }
+            // ProductUnits الحالية أبدًا. السعة لكل مفتاح لقطة (المنتج، الاسم،
+            // المعامل): المرتجع السابق يُطابق من لقطة سطره المنسوخة، والإرثي
+            // (بلا لقطة) سعة مستقلة. لا استعارة عبر الوحدات.
+            var unitValidation = await ValidateReturnUnitsPreTransactionAsync(
+                originalInvoice, request.Items, enInvoicesType.customer_return);
+            if (unitValidation != null)
+                return unitValidation;
 
             // ══ VULN-01: حارس الازدواج داخل الطلب الواحد ══
             // نفس المنتخ مرتين في الطلب (مثال هجومي: {X:5},{X:5} على فاتورة بِيعت 8)
@@ -170,16 +158,10 @@ namespace Sayl.Core.Services
                     return Result<int>.Fail(sessionCheck.Message);
 
                 // إعادة-فحص داخل المعاملة: طلب إرجاع متوازٍ commit بين الفحص الأول وبداية المعاملة
-                // (بنفس حارس التجميع — الازدواج داخل الطلب يُفحص هنا أيضاً)
-                alreadyReturned = await GetReturnedQuantitiesAsync(originalInvoice.InvoiceId, enInvoicesType.customer_return);
-                foreach (var g in GroupRequestItems(request.Items))
-                {
-                    var originalItems = originalInvoice.InvoiceItems.Where(ii => ii.ProductId == g.ProductId).ToList();
-                    decimal sold = originalItems.Sum(ii => ii.Quantity);
-                    decimal returnedSoFar = alreadyReturned.GetValueOrDefault(g.ProductId);
-                    if (g.Quantity > sold - returnedSoFar)
-                        throw new InvalidOperationException($"الكمية المرتجعة أكبر من الكمية المتبقية للمنتج {g.ProductId} (المتبقي: {sold - returnedSoFar}).");
-                }
+                // (السعة لكل مفتاح لقطة + حارس الازدواج داخل الطلب — فشل السباق
+                // رسالة عربية واضحة وتراجع بلا أثر جانبي)
+                await RevalidateReturnCapacityInTransactionAsync(
+                    originalInvoice, request.Items, enInvoicesType.customer_return);
 
                 // ══ VULN-03 (الحل ب): الاسترداد النسبي الدقيق ══
                 // الفاتورة الأصلية بُنيت: صافي = (إجمالي − خصم) + ضريبة.
@@ -298,6 +280,11 @@ namespace Sayl.Core.Services
                 await transaction.CommitAsync();
                 return Result<int>.Ok(returnInvoice.InvoiceId, "تم إنشاء مرتجع البيع بنجاح.");
             }
+            catch (ReturnValidationException rvx)
+            {
+                await transaction.RollbackAsync();
+                return Result<int>.Fail(rvx.Message);
+            }
             catch
             {
                 await transaction.RollbackAsync();
@@ -345,24 +332,13 @@ namespace Sayl.Core.Services
                 return Result<int>.Fail("فاتورة الشراء الأصلية تعود لسنة مالية مغلقة — لا يمكن إنشاء مرتجع مباشر عليها. سجّل تسوية بالفترة الحالية عبر قيد محاسبي معتمد.");
 
             var alreadyReturned = await GetReturnedQuantitiesAsync(originalInvoice.InvoiceId, enInvoicesType.supplier_return);
-            // إرجاع الأساس على فاتورة مختلطة الوحدات — نفس قاعدة مرتجع العميل أعلاه
-            var alreadyReturnedBase = await GetReturnedBaseQuantitiesAsync(originalInvoice.InvoiceId, enInvoicesType.supplier_return);
-            var baseCapacityUsed = new Dictionary<int, decimal>();
 
             // ══ المرحلة 5: وحدة الإرجاع = لقطة السطر الأصلي — نفس قاعدة
-            // مرتجع العميل أعلاه. التحويل مرة واحدة لكل سطر ثم الكل بالأساس.
-            foreach (var item in request.Items)
-            {
-                var unitCheck = ValidateReturnUnitAgainstOriginal(
-                    item,
-                    originalInvoice.InvoiceItems.Where(ii => ii.ProductId == item.ProductId).ToList(),
-                    alreadyReturnedBase.GetValueOrDefault(item.ProductId),
-                    baseCapacityUsed);
-                if (!unitCheck.IsSuccess)
-                    return Result<int>.Fail(unitCheck.Message);
-
-                item.Quantity = unitCheck.Data;
-            }
+            // مرتجع العميل أعلاه: السعة لكل مفتاح لقطة، لا استعارة عبر الوحدات.
+            var unitValidation = await ValidateReturnUnitsPreTransactionAsync(
+                originalInvoice, request.Items, enInvoicesType.supplier_return);
+            if (unitValidation != null)
+                return unitValidation;
 
             // VULN-01: حارس الازدواج داخل الطلب — التجميع قبل الفحص (نفس مرتجع العميل)
             foreach (var g in GroupRequestItems(request.Items))
@@ -388,16 +364,9 @@ namespace Sayl.Core.Services
                 if (!sessionCheck.IsSuccess)
                     return Result<int>.Fail(sessionCheck.Message);
 
-                // إعادة-فحص داخل المعاملة بعد قفل النطاق (بنفس حارس التجميع)
-                alreadyReturned = await GetReturnedQuantitiesAsync(originalInvoice.InvoiceId, enInvoicesType.supplier_return);
-                foreach (var g in GroupRequestItems(request.Items))
-                {
-                    var originalItems = originalInvoice.InvoiceItems.Where(ii => ii.ProductId == g.ProductId).ToList();
-                    decimal sold = originalItems.Sum(ii => ii.Quantity);
-                    decimal returnedSoFar = alreadyReturned.GetValueOrDefault(g.ProductId);
-                    if (g.Quantity > sold - returnedSoFar)
-                        throw new InvalidOperationException($"الكمية المرتجعة أكبر من الكمية المتبقية للمنتج {g.ProductId} (المتبقي: {sold - returnedSoFar}).");
-                }
+                // إعادة-فحص داخل المعاملة بعد قفل النطاق (نفس قاعدة مرتجع العميل)
+                await RevalidateReturnCapacityInTransactionAsync(
+                    originalInvoice, request.Items, enInvoicesType.supplier_return);
 
                 // ══ VULN-03 (الحل ب): الاسترداد النسبي الدقيق — مرتجع المورد ══
                 // فاتورة الشراء الأصلية بُنيت بنفس المعادلة (خصم → ضريبة على الباقي).
@@ -496,6 +465,11 @@ namespace Sayl.Core.Services
                 await transaction.CommitAsync();
                 return Result<int>.Ok(returnInvoice.InvoiceId, "تم إنشاء مرتجع الشراء بنجاح.");
             }
+            catch (ReturnValidationException rvx)
+            {
+                await transaction.RollbackAsync();
+                return Result<int>.Fail(rvx.Message);
+            }
             catch
             {
                 await transaction.RollbackAsync();
@@ -547,11 +521,20 @@ namespace Sayl.Core.Services
         /// وإرجاع اللقطة يُسحب من سطور وحدتها — لا يُختم إرجاع الأساس
         /// بلقطة سطر أخرى ولا العكس.
         /// </summary>
-        private static IEnumerable<(int ProductId, string? UnitKey, decimal Quantity)> GroupRequestItemsByUnit(
+        private static IEnumerable<(int ProductId, string? UnitName, decimal? UnitFactorToBase, decimal Quantity)> GroupRequestItemsByUnit(
             List<DtoReturnItem> items) =>
             items
-                .GroupBy(i => (i.ProductId, UnitKey: string.IsNullOrWhiteSpace(i.UnitName) ? (string?)null : i.UnitName!.Trim()))
-                .Select(g => (g.Key.ProductId, g.Key.UnitKey, g.Sum(i => i.Quantity)));
+                .GroupBy(i => (i.ProductId,
+                               UnitName: string.IsNullOrWhiteSpace(i.UnitName) ? (string?)null : i.UnitName!.Trim(),
+                               UnitFactorToBase: string.IsNullOrWhiteSpace(i.UnitName) ? (decimal?)null : i.UnitFactorToBase))
+                .Select(g => (g.Key.ProductId, g.Key.UnitName, g.Key.UnitFactorToBase, g.Sum(i => i.Quantity)));
+
+        /// <summary>فشل تحقق داخل معاملة Serializable: الرسالة عربية واضحة
+        /// تصل للمستخدم كما هي، والتراجع كامل بلا أي أثر جانبي.</summary>
+        private class ReturnValidationException : Exception
+        {
+            public ReturnValidationException(string message) : base(message) { }
+        }
 
         /// <summary>
         /// المرحلة 5: وحدة الإرجاع تُتحقق مقابل اللقطة المخزنة على سطر الفاتورة
@@ -561,16 +544,77 @@ namespace Sayl.Core.Services
         /// (اسم مطابق + معامل مطابق ضمن التسامح). تُعيد الكمية بالوحدة الأساس
         /// (التحويل مرة واحدة لكل سطر عند حد الخدمة).
         ///
-        /// الفاتورة المختلطة (سطور لقطة + سطور إرثية لنفس المنتج — 1 كرتون
-        /// + 3 حبات في سلة واحدة): إرجاع الأساس مسموح لكن مقيّدًا بسعة
-        /// السطور الإرثية وحدها = مجموع كمياتها ناقص المرتجع الأساسي السابق
-        /// (alreadyReturnedBase) ناقص ما طُلب بالأساس سابقًا في الطلب نفسه
-        /// (baseCapacityUsed — تجميع داخل الطلب ضد الازدواج). إرجاع الأساس
-        /// يُخزَّن دائمًا بلا لقطة حتى لو شارك المنتج سطور لقطة.
+        /// سعة لقطة الوحدة: مفتاح (المنتج، الاسم، المعامل) — بركة مستقلة لا
+        /// استعارة عبرها. السعة = مجموع سطور اللقطة المطابقة ناقص المرتجع
+        /// السابق المطابق للقطة نفسها (مفتاح null/null = الإرثي) ناقص ما
+        /// أُرجع بنفس المفتاح في هذا الطلب (snapshotUsed). الفاتورة المختلطة:
+        /// إرجاع الأساس مقيد بسعة السطور الإرثية وحدها ويُخزَّن بلا لقطة.
         /// </summary>
+        /// <summary>حلقة تحقق بنود المرتجع مقابل لقطات السطور الأصلية —
+        /// مشتركة بين مرتجع العميل ومرتجع المورد (لا انحراف). تُعيد null عند
+        /// النجاح (بعد تحويل الكميات إلى الأساس)، أو فشلاً برسالة عربية واضحة.
+        /// التجميع داخل الطلب (snapshotUsed) بمفتاح اللقطة الكامل: الطلب
+        /// المختلط (كرتون + أساس + وحدة أخرى) لا يستطيع إنفاق سعة مفتاح
+        /// مرتين في الطلب الواحد.</summary>
+        private async Task<Result<int>?> ValidateReturnUnitsPreTransactionAsync(
+            Invoice originalInvoice, List<DtoReturnItem> items, enInvoicesType returnType)
+        {
+            var returnedBySnapshot = await GetReturnedQuantitiesBySnapshotAsync(originalInvoice.InvoiceId, returnType);
+            var snapshotUsed = new Dictionary<(int ProductId, string? UnitName, decimal? UnitFactorToBase), decimal>();
+
+            foreach (var item in items)
+            {
+                var unitCheck = ValidateReturnUnitAgainstOriginal(
+                    item,
+                    originalInvoice.InvoiceItems.Where(ii => ii.ProductId == item.ProductId).ToList(),
+                    returnedBySnapshot,
+                    snapshotUsed);
+                if (!unitCheck.IsSuccess)
+                    return Result<int>.Fail(unitCheck.Message);
+
+                item.Quantity = unitCheck.Data;
+            }
+
+            return null;
+        }
+
+        /// <summary>إعادة-فحص داخل معاملة Serializable: السعة لكل مفتاح لقطة
+        /// (المنتج، الاسم، المعامل) تُقاس على بيانات المرتجعات السابقة المُجلب
+        /// حديثًا بعد قفل النطاق — مرتجعان متوازيان لا يستطيعان إنفاق نفس
+        /// السعة. الحارس الإجمالي لكل منتج يبقى معه. الفشل يرمي
+        /// ReturnValidationException برسالة عربية واضحة → تراجع كامل بلا أثر
+        /// جانبي، والرسالة تصل للمستخدم كما هي.</summary>
+        private async Task RevalidateReturnCapacityInTransactionAsync(
+            Invoice originalInvoice, List<DtoReturnItem> items, enInvoicesType returnType)
+        {
+            var alreadyReturned = await GetReturnedQuantitiesAsync(originalInvoice.InvoiceId, returnType);
+            foreach (var g in GroupRequestItems(items))
+            {
+                var originalItems = originalInvoice.InvoiceItems.Where(ii => ii.ProductId == g.ProductId).ToList();
+                decimal sold = originalItems.Sum(ii => ii.Quantity);
+                decimal returnedSoFar = alreadyReturned.GetValueOrDefault(g.ProductId);
+                if (g.Quantity > sold - returnedSoFar)
+                    throw new ReturnValidationException($"الكمية المرتجعة أكبر من الكمية المتبقية للمنتج {g.ProductId} (المتبقي: {sold - returnedSoFar}).");
+            }
+
+            var returnedBySnapshot = await GetReturnedQuantitiesBySnapshotAsync(originalInvoice.InvoiceId, returnType);
+            var snapshotUsed = new Dictionary<(int ProductId, string? UnitName, decimal? UnitFactorToBase), decimal>();
+            foreach (var item in items)
+            {
+                var unitCheck = ValidateReturnUnitAgainstOriginal(
+                    item,
+                    originalInvoice.InvoiceItems.Where(ii => ii.ProductId == item.ProductId).ToList(),
+                    returnedBySnapshot,
+                    snapshotUsed);
+                if (!unitCheck.IsSuccess)
+                    throw new ReturnValidationException(unitCheck.Message);
+            }
+        }
+
         private static Result<decimal> ValidateReturnUnitAgainstOriginal(
             DtoReturnItem item, List<InvoiceItem> originalLines,
-            decimal alreadyReturnedBase, Dictionary<int, decimal> baseCapacityUsed)
+            IReadOnlyDictionary<(int ProductId, string? UnitName, decimal? UnitFactorToBase), decimal> returnedBySnapshot,
+            Dictionary<(int ProductId, string? UnitName, decimal? UnitFactorToBase), decimal> snapshotUsed)
         {
             bool hasSnapshotLines = originalLines.Any(l => !string.IsNullOrWhiteSpace(l.UnitName));
             bool hasLegacyLines = originalLines.Any(l => string.IsNullOrWhiteSpace(l.UnitName));
@@ -589,38 +633,51 @@ namespace Sayl.Core.Services
                     return Result<decimal>.Fail("الكمية يجب أن تكون أكبر من صفر.");
 
                 // فاتورة مختلطة: سعة الأساس = السطور الإرثية فقط — ناقص المرتجع
-                // الأساسي السابق ناقص المُجمَّع في هذا الطلب. اللقطة سعة منفصلة.
+                // الأساسي السابق (سطور المرتجع بلا لقطة) ناقص المُجمَّع في هذا
+                // الطلب على مفتاح الأساس. اللقطات سعة منفصلة لا تُستعار.
                 if (hasSnapshotLines)
                 {
+                    var baseKey = (item.ProductId, (string?)null, (decimal?)null);
                     decimal baseLineSum = originalLines
                         .Where(l => string.IsNullOrWhiteSpace(l.UnitName))
                         .Sum(l => l.Quantity);
-                    decimal remainingCapacity = baseLineSum - alreadyReturnedBase
-                        - baseCapacityUsed.GetValueOrDefault(item.ProductId);
+                    decimal remainingCapacity = baseLineSum - returnedBySnapshot.GetValueOrDefault(baseKey)
+                        - snapshotUsed.GetValueOrDefault(baseKey);
                     if (legacyBaseQty > remainingCapacity + UnitConversion.QuantityTolerance)
                         return Result<decimal>.Fail(
                             $"الكمية المتاحة للإرجاع بوحدة الأساس من هذا المنتج هي {Math.Max(remainingCapacity, 0m):0.###} فقط — لا يمكن إرجاع {legacyBaseQty:0.###}.");
 
-                    baseCapacityUsed[item.ProductId] = baseCapacityUsed.GetValueOrDefault(item.ProductId) + legacyBaseQty;
+                    snapshotUsed[baseKey] = snapshotUsed.GetValueOrDefault(baseKey) + legacyBaseQty;
                 }
 
                 return Result<decimal>.Ok(legacyBaseQty);
             }
 
-            // ── إرجاع بوحدة إدخال: يجب أن تطابق لقطة سطر أصلي ──
+            // ── إرجاع بوحدة إدخال: يجب أن تطابق لقطة سطر أصلي (اسم + معامل ضمن التسامح) ──
             if (!hasSnapshotLines)
                 return Result<decimal>.Fail($"الفاتورة الأصلية لهذا المنتج بوحدة الأساس — لا يمكن الإرجاع بوحدة «{item.UnitName}».");
 
+            decimal itemFactor = item.UnitFactorToBase ?? 1m;
             var matchingLines = originalLines
-                .Where(l => string.Equals(l.UnitName?.Trim(), item.UnitName.Trim(), StringComparison.Ordinal))
+                .Where(l => string.Equals(l.UnitName?.Trim(), item.UnitName.Trim(), StringComparison.Ordinal)
+                         && Math.Abs((l.UnitFactorToBase ?? 1m) - itemFactor) < UnitConversion.QuantityTolerance)
                 .ToList();
             if (matchingLines.Count == 0)
+            {
+                // الاسم نفسه بمعامل مختلف = بركة سعة مستقلة — لا مطابقة
+                bool nameMatches = originalLines.Any(l => string.Equals(l.UnitName?.Trim(), item.UnitName.Trim(), StringComparison.Ordinal));
+                if (nameMatches)
+                    return Result<decimal>.Fail($"معامل تحويل الوحدة «{item.UnitName}» لا يطابق أي لقطة مخزنة على فاتورة الأصلية لهذا المنتج — كل معامل بركة سعة مستقلة.");
                 return Result<decimal>.Fail($"وحدة الإرجاع «{item.UnitName}» لا تطابق وحدة الفاتورة الأصلية لهذا المنتج.");
+            }
 
             if (!item.EnteredQuantity.HasValue || item.EnteredQuantity.Value <= 0)
                 return Result<decimal>.Fail($"الكمية المُدخلة بوحدة «{item.UnitName}» يجب أن تكون أكبر من صفر.");
 
+            // توحيد لقطة البند على القيم المخزنة — التجميع والسعة لاحقًا على
+            // مفتاح اللقطة المخزنة حصرًا (الاسم نفسه بمعامل آخر = مفتاح آخر).
             decimal storedFactor = matchingLines.First().UnitFactorToBase ?? 1m;
+            string storedName = matchingLines.First().UnitName!.Trim();
             if (!item.UnitFactorToBase.HasValue
                 || Math.Abs(item.UnitFactorToBase.Value - storedFactor) >= UnitConversion.QuantityTolerance)
                 return Result<decimal>.Fail($"معامل تحويل الوحدة «{item.UnitName}» لا يطابق لقطة الفاتورة الأصلية ({storedFactor:0.######}).");
@@ -632,6 +689,23 @@ namespace Sayl.Core.Services
                     $"الكمية بالوحدة الأساس ({item.Quantity:0.###}) لا تطابق الكمية المُدخلة " +
                     $"({item.EnteredQuantity.Value:0.###} × {storedFactor:0.######} = {recomputedBase:0.###}) لوحدة «{item.UnitName}».");
 
+            // ══ سعة لقطة الوحدة: مفتاح (المنتج، الاسم، المعامل) ══
+            // السعة = مجموع كميات سطور اللقطة المطابقة ناقص المرتجع السابق
+            // المطابق للقطة نفسها (من سطور المرتجع المنسوخة) ناقص ما أُرجع
+            // بنفس المفتاح في هذا الطلب. لا استعارة من سعة وحدة أخرى ولا من
+            // الأساس — كل مفتاح بركة مستقلة.
+            var snapshotKey = (item.ProductId, storedName, (decimal?)storedFactor);
+            decimal snapshotCapacity = matchingLines.Sum(l => l.Quantity)
+                - returnedBySnapshot.GetValueOrDefault(snapshotKey)
+                - snapshotUsed.GetValueOrDefault(snapshotKey);
+            if (recomputedBase > snapshotCapacity + UnitConversion.QuantityTolerance)
+                return Result<decimal>.Fail(
+                    $"الكمية المتاحة للإرجاع بوحدة «{storedName}» من هذا المنتج هي {Math.Max(snapshotCapacity, 0m):0.###} (بالوحدة الأساس) فقط — لا يمكن إرجاع {recomputedBase:0.###}.");
+
+            snapshotUsed[snapshotKey] = snapshotUsed.GetValueOrDefault(snapshotKey) + recomputedBase;
+
+            item.UnitName = storedName;
+            item.UnitFactorToBase = storedFactor;
             return Result<decimal>.Ok(recomputedBase);
         }
 
@@ -650,8 +724,8 @@ namespace Sayl.Core.Services
         /// </summary>
         private static List<(int LineIndex, int ProductId, decimal Quantity, decimal ItemPrice, decimal? ItemCost, int? BatchId, string? UnitName, decimal? UnitFactorToBase, decimal? EnteredQuantity)> AllocateAcrossOriginalLines(
             IEnumerable<InvoiceItem> originalItems,
-            IEnumerable<(int ProductId, string? UnitKey, decimal Quantity)> groupedRequestByUnit,
-            IReadOnlyDictionary<(int ProductId, int? BatchId), decimal> returnedByBatch)
+            IEnumerable<(int ProductId, string? UnitName, decimal? UnitFactorToBase, decimal Quantity)> groupedRequestByUnit,
+            IReadOnlyDictionary<(int ProductId, int? BatchId, string? UnitName, decimal? UnitFactorToBase), decimal> returnedByBatch)
         {
             var ordered = originalItems
                 .Select((ii, index) => (Item: ii, Index: index))
@@ -663,27 +737,33 @@ namespace Sayl.Core.Services
                 .ThenBy(x => x.Index)
                 .ToList();
 
-            // سعة كل دفعة المتبقية للإرجاع: المباع منها عبر سطور الفاتورة ناقص المرتجع سابقًا
+            // سعة كل (دفعة × لقطة وحدة) المتبقية للإرجاع: ما بِيع منها عبر
+            // سطور الفاتورة على هذه اللقطة ناقص المرتجع سابقًا من الدفعة نفسها
+            // بنفس اللقطة. المفتاح يشمل اللقطة — سعة الكرتون لا تُستعار من
+            // سعة الأساس على الدفعة نفسها ولا العكس.
             var batchRemaining = ordered
-                .GroupBy(x => (x.Item.ProductId, x.Item.BatchId))
+                .GroupBy(x => (x.Item.ProductId, x.Item.BatchId,
+                               UnitName: string.IsNullOrWhiteSpace(x.Item.UnitName) ? (string?)null : x.Item.UnitName!.Trim(),
+                               UnitFactorToBase: string.IsNullOrWhiteSpace(x.Item.UnitName) ? (decimal?)null : x.Item.UnitFactorToBase))
                 .ToDictionary(
                     g => g.Key,
                     g => g.Sum(x => x.Item.Quantity)
                          - returnedByBatch.GetValueOrDefault(g.Key));
 
-            // الطلب مفهرس بـ(المنتج، مفتاح الوحدة) — كل مجموعة تستهلك سعة سطورها
-            // المطابقة وحدها، بينما سعة الدفعة (batchRemaining) مشتركة بين
-            // المجموعتين لأن كل الكميات بوحدة الأساس على الدفعة نفسها
-            var request = groupedRequestByUnit.ToDictionary(g => (g.ProductId, g.UnitKey), g => g.Quantity);
+            // الطلب مفهرس بمفتاح اللقطة الكامل (المنتج، الاسم، المعامل) —
+            // كل مجموعة تستهلك سعة سطور لقعتها وحدها: FEFO داخل سطور المفتاح
+            // نفسه، ولا استعارة عبر الوحدات ولا عبر الدفعات الأخرى.
+            var request = groupedRequestByUnit.ToDictionary(g => (g.ProductId, g.UnitName, g.UnitFactorToBase), g => g.Quantity);
             var result = new List<(int LineIndex, int ProductId, decimal Quantity, decimal ItemPrice, decimal? ItemCost, int? BatchId, string? UnitName, decimal? UnitFactorToBase, decimal? EnteredQuantity)>();
 
             foreach (var x in ordered)
             {
                 string? lineUnitKey = string.IsNullOrWhiteSpace(x.Item.UnitName) ? null : x.Item.UnitName!.Trim();
-                if (!request.TryGetValue((x.Item.ProductId, lineUnitKey), out decimal remaining) || remaining <= 0)
+                decimal? lineFactor = lineUnitKey == null ? null : x.Item.UnitFactorToBase ?? 1m;
+                if (!request.TryGetValue((x.Item.ProductId, lineUnitKey, lineFactor), out decimal remaining) || remaining <= 0)
                     continue;
 
-                var key = (x.Item.ProductId, x.Item.BatchId);
+                var key = (x.Item.ProductId, x.Item.BatchId, lineUnitKey, lineFactor);
                 if (!batchRemaining.TryGetValue(key, out decimal lineCapacity) || lineCapacity <= 0)
                     continue;
 
@@ -703,7 +783,7 @@ namespace Sayl.Core.Services
                         : Math.Round(take / takeUnitFactor!.Value, 3, MidpointRounding.AwayFromZero));
 
                 result.Add((x.Index, x.Item.ProductId, take, x.Item.ItemPrice, x.Item.ItemCost, x.Item.BatchId, takeUnitName, takeUnitFactor, takeEntered));
-                request[(x.Item.ProductId, lineUnitKey)] = remaining - take;
+                request[(x.Item.ProductId, lineUnitKey, lineFactor)] = remaining - take;
                 batchRemaining[key] = lineCapacity - take;
             }
 
@@ -724,27 +804,6 @@ namespace Sayl.Core.Services
         }
 
         /// <summary>
-        /// الكميات الأساسية المرتجعة سابقًا على الفاتورة الأصلية (سطور المرتجع
-        /// بلا لقطة — إرجاع وحدة الأساس). سعة إرجاع الأساس على الفاتورة
-        /// المختلطة تُخصم منها هذه الكميات وحدها: مرتجعات اللقطة (باسم وحدة)
-        /// تسحب من سعة سطور اللقطة لا من سعة السطور الإرثية.
-        /// </summary>
-        private async Task<Dictionary<int, decimal>> GetReturnedBaseQuantitiesAsync(
-            int originalInvoiceId, enInvoicesType returnType)
-        {
-            var returnedItems = await _dbContext.InvoiceItems
-                .Where(ii => ii.Invoice.OriginalInvoiceId == originalInvoiceId
-                          && ii.Invoice.Type == returnType
-                          && ii.Invoice.Status == enInvoicesStatus.completed
-                          && (ii.UnitName == null || ii.UnitName == ""))
-                .GroupBy(ii => ii.ProductId)
-                .Select(g => new { ProductId = g.Key, Quantity = g.Sum(ii => ii.Quantity) })
-                .ToListAsync();
-
-            return returnedItems.ToDictionary(x => x.ProductId, x => x.Quantity);
-        }
-
-        /// <summary>
         /// الكميات المرتجعة سابقًا على الفاتورة الأصلية مصنّفة حسب (المنتج، الدفعة).
         /// بند المرتجع يحمل BatchId الدفعة الأصلية كما سُجلت على سطر البيع/الشراء
         /// (السحب عند البيع يقسم السطر صفًا لكل دفعة فعلية) — فالتتبع دقيق
@@ -752,18 +811,49 @@ namespace Sayl.Core.Services
         /// سطر/دفعة في AllocateAcrossOriginalLines: التوزيع لا يعيد إلى دفعة
         /// أكثر مما بِيع منها أصلًا عند تكرار المرتجعات الجزئية.
         /// </summary>
-        private async Task<Dictionary<(int ProductId, int? BatchId), decimal>> GetReturnedQuantitiesByBatchAsync(
+        private async Task<Dictionary<(int ProductId, string? UnitName, decimal? UnitFactorToBase), decimal>> GetReturnedQuantitiesBySnapshotAsync(
             int originalInvoiceId, enInvoicesType returnType)
         {
             var returnedItems = await _dbContext.InvoiceItems
                 .Where(ii => ii.Invoice.OriginalInvoiceId == originalInvoiceId
                           && ii.Invoice.Type == returnType
                           && ii.Invoice.Status == enInvoicesStatus.completed)
-                .GroupBy(ii => new { ii.ProductId, ii.BatchId })
-                .Select(g => new { g.Key.ProductId, g.Key.BatchId, Quantity = g.Sum(ii => ii.Quantity) })
+                .GroupBy(ii => new { ii.ProductId, ii.UnitName, ii.UnitFactorToBase })
+                .Select(g => new { g.Key.ProductId, g.Key.UnitName, g.Key.UnitFactorToBase, Quantity = g.Sum(ii => ii.Quantity) })
                 .ToListAsync();
 
-            return returnedItems.ToDictionary(x => (x.ProductId, x.BatchId), x => x.Quantity);
+            return returnedItems.ToDictionary(
+                x => (x.ProductId,
+                      string.IsNullOrWhiteSpace(x.UnitName) ? (string?)null : x.UnitName!.Trim(),
+                      string.IsNullOrWhiteSpace(x.UnitName) ? (decimal?)null : x.UnitFactorToBase),
+                x => x.Quantity);
+        }
+
+        /// <summary>
+        /// الكميات المرتجعة سابقًا على الفاتورة الأصلية مصنّفة حسب (المنتج، الدفعة،
+        /// لقطة الوحدة). بند المرتجع يحمل BatchId الدفعة الأصلية كما سُجلت على سطر
+        /// البيع/الشراء (السحب عند البيع يقسم السطر صفًا لكل دفعة فعلية) ولقطة
+        /// الوحدة المنسوخة من سطر الأصلي — فالتتبع دقيق ولا يُخمَّن الدفعة من
+        /// ProductId وحده. هذا المفتاح يصحح سعة كل (سطر/دفعة × لقطة) في
+        /// AllocateAcrossOriginalLines: التوزيع لا يعيد إلى دفعة/لقطة أكثر مما
+        /// بِيع منها أصلًا عند تكرار المرتجعات الجزئية.
+        /// </summary>
+        private async Task<Dictionary<(int ProductId, int? BatchId, string? UnitName, decimal? UnitFactorToBase), decimal>> GetReturnedQuantitiesByBatchAsync(
+            int originalInvoiceId, enInvoicesType returnType)
+        {
+            var returnedItems = await _dbContext.InvoiceItems
+                .Where(ii => ii.Invoice.OriginalInvoiceId == originalInvoiceId
+                          && ii.Invoice.Type == returnType
+                          && ii.Invoice.Status == enInvoicesStatus.completed)
+                .GroupBy(ii => new { ii.ProductId, ii.BatchId, ii.UnitName, ii.UnitFactorToBase })
+                .Select(g => new { g.Key.ProductId, g.Key.BatchId, g.Key.UnitName, g.Key.UnitFactorToBase, Quantity = g.Sum(ii => ii.Quantity) })
+                .ToListAsync();
+
+            return returnedItems.ToDictionary(
+                x => (x.ProductId, x.BatchId,
+                      string.IsNullOrWhiteSpace(x.UnitName) ? (string?)null : x.UnitName!.Trim(),
+                      string.IsNullOrWhiteSpace(x.UnitName) ? (decimal?)null : x.UnitFactorToBase),
+                x => x.Quantity);
         }
 
         private async Task RestockProductAsync(int productId, decimal quantity, int? batchId, Invoice returnInvoice, DateTime nowUtc)

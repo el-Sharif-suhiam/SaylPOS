@@ -256,4 +256,223 @@ public class MixedUnitReturnTests
         Assert.False(r.IsSuccess);
         Assert.Equal(8m, await AvailableAsync(seed.ProductId)); // 20 − 12 بلا تغيير
     }
+
+    // ══ 4) 1.2 كرتون من كرتون واحد مُباع (3 حبات متبقية) → رفض بلا أثر جانبي ══
+
+    [Fact]
+    public async Task OverSnapshotRequest_Rejected_NoSideEffects()
+    {
+        string marker = $"snap4-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        await AddUnitAsync(seed, "كرتون", 12m);
+        await ReceiveAsync(seed, seed.ProductId, 20m, $"B-{marker}");
+        int saleId = await MixedSaleAsync(seed, "كرتون", 12m); // سعة الكرتون 12 أساس، المُطلب 14.4
+
+        var r = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1.2m, "كرتون", 12m);
+        Assert.False(r.IsSuccess); // لا استعارة من سعة الحبات على الدفعة نفسها
+
+        Assert.Equal(5m, await AvailableAsync(seed.ProductId)); // بلا تغيير
+        await using var db = _fx.CreateContext();
+        Assert.False(await db.Invoices.AnyAsync(i => i.OriginalInvoiceId == saleId));
+        Assert.Equal(0, await db.StockMovements.CountAsync(m => m.SourceId == saleId
+            && m.MovementType == enStockMovementType.customer_return));
+    }
+
+    // ══ 5) 5 حبات من 3 مُباعة (الكرتون متبقٍ) → رفض: الأساس لا يستعير من الكرتون ══
+
+    [Fact]
+    public async Task BaseOverLegacyCapacity_WithCartonRemaining_Rejected()
+    {
+        string marker = $"snap5-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        await AddUnitAsync(seed, "كرتون", 12m);
+        await ReceiveAsync(seed, seed.ProductId, 20m, $"B-{marker}");
+        int saleId = await MixedSaleAsync(seed, "كرتون", 12m);
+
+        var r = await ReturnBaseAsync(seed, saleId, seed.ProductId, 5m);
+        Assert.False(r.IsSuccess); // السعة الإرثية 3 فقط
+
+        Assert.Equal(5m, await AvailableAsync(seed.ProductId)); // بلا تغيير
+    }
+
+    // ══ 6) جزئيات متكررة: 0.5 كرتون OK ثم 0.6 مرفوضة — 2 من 3 حبات OK ثم 2 مرفوضة ══
+
+    [Fact]
+    public async Task RepeatedPartials_TrackPerSnapshotCapacity()
+    {
+        string marker = $"snap6-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        await AddUnitAsync(seed, "كرتون", 12m);
+        await ReceiveAsync(seed, seed.ProductId, 20m, $"B-{marker}");
+        int saleId = await MixedSaleAsync(seed, "كرتون", 12m);
+
+        var half = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 0.5m, "كرتون", 12m);
+        Assert.True(half.IsSuccess, half.Message); // 6 أساس
+        Assert.Equal(11m, await AvailableAsync(seed.ProductId)); // 5 + 6
+
+        var over = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 0.6m, "كرتون", 12m);
+        Assert.False(over.IsSuccess); // 7.2 أساس > سعة الكرتون المتبقية 6
+
+        var two = await ReturnBaseAsync(seed, saleId, seed.ProductId, 2m);
+        Assert.True(two.IsSuccess, two.Message);
+        Assert.Equal(13m, await AvailableAsync(seed.ProductId)); // 11 + 2
+
+        var overBase = await ReturnBaseAsync(seed, saleId, seed.ProductId, 2m);
+        Assert.False(overBase.IsSuccess); // المتبقي الإرثي 1 فقط
+    }
+
+    // ══ 7) طلب مختلط واحد (0.5 كرتون + 2 حبة): صفوف لكل لقطة، توريد 8 أساس ══
+
+    [Fact]
+    public async Task MixedRequest_PerSnapshotRows_RestocksCombinedBase()
+    {
+        string marker = $"snap7-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        await AddUnitAsync(seed, "كرتون", 12m);
+        await ReceiveAsync(seed, seed.ProductId, 20m, $"B-{marker}");
+        int saleId = await MixedSaleAsync(seed, "كرتون", 12m); // 15 أساس × 20 = 300
+
+        await using var db = _fx.CreateContext();
+        var r = await new clsReturnService(db).CreateCustomerReturnAsync(new DtoReturnRequest
+        {
+            OriginalInvoiceId = saleId,
+            UserId = seed.UserId,
+            Items =
+            {
+                new DtoReturnItem
+                {
+                    ProductId = seed.ProductId, Quantity = 6m,
+                    EnteredQuantity = 0.5m, UnitName = "كرتون", UnitFactorToBase = 12m
+                },
+                new DtoReturnItem { ProductId = seed.ProductId, Quantity = 2m }
+            }
+        });
+        Assert.True(r.IsSuccess, r.Message);
+
+        var ret = await db.Invoices.Include(i => i.InvoiceItems).FirstAsync(i => i.InvoiceId == r.Data);
+        Assert.Equal(2, ret.InvoiceItems.Count);
+
+        var cartonRow = ret.InvoiceItems.Single(l => l.UnitName == "كرتون");
+        Assert.Equal(6m, cartonRow.Quantity);
+        Assert.Equal(0.5m, cartonRow.EnteredQuantity);
+        Assert.Equal(12m, cartonRow.UnitFactorToBase);
+
+        var baseRow = ret.InvoiceItems.Single(l => l.UnitName == null);
+        Assert.Equal(2m, baseRow.Quantity);
+        Assert.Null(baseRow.UnitFactorToBase);
+
+        Assert.Equal(-160.00m, ret.NetAmount); // (6 + 2) × 20
+        Assert.Equal(13m, await AvailableAsync(seed.ProductId)); // 5 + 8
+    }
+
+    // ══ 8) دفعة واحدة يشاركها الكرتون والحبات: لا استعارة بالاتجاهين ══
+
+    [Fact]
+    public async Task SharedBatch_NoCrossBorrowing_EitherDirection()
+    {
+        string marker = $"snap8-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        await AddUnitAsync(seed, "كرتون", 12m);
+        await ReceiveAsync(seed, seed.ProductId, 20m, $"B-{marker}");
+        int saleId = await MixedSaleAsync(seed, "كرتون", 12m);
+
+        // السطران (كرتون + حبات) على الدفعة نفسها فعلًا
+        int batchId;
+        await using (var db = _fx.CreateContext())
+        {
+            var lines = await db.InvoiceItems.AsNoTracking()
+                .Where(l => l.InvoiceId == saleId && l.ProductId == seed.ProductId).ToListAsync();
+            Assert.Equal(2, lines.Count);
+            batchId = lines.Select(l => l.BatchId!.Value).Distinct().Single();
+            Assert.True(batchId > 0);
+        }
+
+        // 1 كرتون → OK (يستهلك سعة الكرتون على هذه الدفعة حصرًا)
+        var carton = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1m, "كرتون", 12m);
+        Assert.True(carton.IsSuccess, carton.Message);
+        Assert.Equal(17m, await AvailableAsync(seed.ProductId)); // 5 + 12
+
+        // 0.1 كرتون مرفوضة رغم بقاء 3 حبات أساس على الدفعة نفسها
+        var overCarton = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 0.1m, "كرتون", 12m);
+        Assert.False(overCarton.IsSuccess);
+        Assert.Equal(17m, await AvailableAsync(seed.ProductId)); // بلا تغيير
+
+        // والحبات ما زالت محصورة بسعتها الإرثية 3: 2 OK ثم 2 مرفوضة
+        var two = await ReturnBaseAsync(seed, saleId, seed.ProductId, 2m);
+        Assert.True(two.IsSuccess, two.Message);
+        Assert.Equal(19m, await AvailableAsync(seed.ProductId)); // 17 + 2
+
+        var overBase = await ReturnBaseAsync(seed, saleId, seed.ProductId, 2m);
+        Assert.False(overBase.IsSuccess);
+        Assert.Equal(19m, await AvailableAsync(seed.ProductId)); // بلا تغيير
+    }
+
+    // ══ 9) «كرتون» بمعاملين (12 و24) على سطرين: كل معامل بركة مستقلة ══
+
+    [Fact]
+    public async Task SameNameDifferentFactors_DistinctPools()
+    {
+        string marker = $"snap9-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+
+        int saleId;
+        await using (var db = _fx.CreateContext())
+        {
+            var invoice = new Invoice
+            {
+                Type = enInvoicesType.sale,
+                Status = enInvoicesStatus.completed,
+                PaymentStatus = enPaymentStatus.paid,
+                PartyType = 'C',
+                PartyId = seed.CustomerId,
+                UserId = seed.UserId,
+                TotalAmount = 360m, // (12 × 10) + (24 × 10)
+                DiscountAmount = 0m,
+                TaxAmount = 0m,
+                NetAmount = 360m,
+                InvoiceNumber = TestSeed.NewInvoiceNumber(),
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Invoices.Add(invoice);
+            await db.SaveChangesAsync();
+            db.InvoiceItems.Add(new InvoiceItem
+            {
+                InvoiceId = invoice.InvoiceId, ProductId = seed.ProductId,
+                Quantity = 12m, ItemPrice = 10m,
+                UnitName = "كرتون", UnitFactorToBase = 12m, EnteredQuantity = 1m
+            });
+            db.InvoiceItems.Add(new InvoiceItem
+            {
+                InvoiceId = invoice.InvoiceId, ProductId = seed.ProductId,
+                Quantity = 24m, ItemPrice = 10m,
+                UnitName = "كرتون", UnitFactorToBase = 24m, EnteredQuantity = 1m
+            });
+            await db.SaveChangesAsync();
+            saleId = invoice.InvoiceId;
+        }
+
+        // طلب كرتون (معامل 12) يستهلك سطر معامل 12 حصرًا
+        var f12 = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1m, "كرتون", 12m);
+        Assert.True(f12.IsSuccess, f12.Message);
+        await using (var db = _fx.CreateContext())
+        {
+            var row = Assert.Single(await db.InvoiceItems.AsNoTracking()
+                .Where(l => l.InvoiceId == f12.Data).ToListAsync());
+            Assert.Equal(12m, row.Quantity);
+            Assert.Equal(12m, row.UnitFactorToBase);
+        }
+
+        // كرتون ثانٍ بمعامل 12 مرفوض رغم بقاء سعة معامل 24 كاملة
+        var f12Again = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1m, "كرتون", 12m);
+        Assert.False(f12Again.IsSuccess);
+
+        // معامل لا يطابق أي سطر (36) مرفوض
+        var f36 = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1m, "كرتون", 36m);
+        Assert.False(f36.IsSuccess);
+
+        // ومعامل 24 يُرجع من بركته الخاصة
+        var f24 = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1m, "كرتون", 24m);
+        Assert.True(f24.IsSuccess, f24.Message);
+        Assert.Equal(36m, await AvailableAsync(seed.ProductId)); // 0 + 12 + 24 — بركتان منفصلتان
+    }
 }
