@@ -475,4 +475,409 @@ public class MixedUnitReturnTests
         Assert.True(f24.IsSuccess, f24.Message);
         Assert.Equal(36m, await AvailableAsync(seed.ProductId)); // 0 + 12 + 24 — بركتان منفصلتان
     }
+
+    // ══ 10) معاملان متقريبان لنفس الاسم (12 و12.0001 — فرق أقل من التسامح 0.0005): ══
+    // ══ هوية اللقطة = المعامل المخزن حرفيًا — لا دمج ضمن التسامح أبدًا ══
+
+    /// <summary>فاتورة بمعاملين متقريبين لنفس الاسم: الكميات كلها 12 أساس
+    /// (آمنة لمقياس (10,3)) — التفريق بالمفتاح حرفيًا لا بالكمية.</summary>
+    private async Task<int> CloseFactorsInvoiceAsync(TestSeed seed)
+    {
+        await using var db = _fx.CreateContext();
+        var invoice = new Invoice
+        {
+            Type = enInvoicesType.sale,
+            Status = enInvoicesStatus.completed,
+            PaymentStatus = enPaymentStatus.paid,
+            PartyType = 'C',
+            PartyId = seed.CustomerId,
+            UserId = seed.UserId,
+            TotalAmount = 240m, // 12 × 10 + 12 × 10
+            DiscountAmount = 0m,
+            TaxAmount = 0m,
+            NetAmount = 240m,
+            InvoiceNumber = TestSeed.NewInvoiceNumber(),
+            CreatedAt = DateTime.UtcNow
+        };
+        db.Invoices.Add(invoice);
+        await db.SaveChangesAsync();
+        db.InvoiceItems.Add(new InvoiceItem
+        {
+            InvoiceId = invoice.InvoiceId, ProductId = seed.ProductId,
+            Quantity = 12m, ItemPrice = 10m,
+            UnitName = "كرتون", UnitFactorToBase = 12m, EnteredQuantity = 1m
+        });
+        db.InvoiceItems.Add(new InvoiceItem
+        {
+            InvoiceId = invoice.InvoiceId, ProductId = seed.ProductId,
+            Quantity = 12m, ItemPrice = 10m,
+            UnitName = "كرتون", UnitFactorToBase = 12.0001m, EnteredQuantity = 1m
+        });
+        await db.SaveChangesAsync();
+        return invoice.InvoiceId;
+    }
+
+    [Fact]
+    public async Task CloseFactors_SameName_DistinctExactPools_NoToleranceMerge()
+    {
+        string marker = $"snap10-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int saleId = await CloseFactorsInvoiceAsync(seed);
+
+        // معامل 12 يستهلك بركة 12 حصرًا رغم وجود بركة 12.0001 القريبة
+        var f12 = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1m, "كرتون", 12m);
+        Assert.True(f12.IsSuccess, f12.Message);
+        await using (var db = _fx.CreateContext())
+        {
+            var row = Assert.Single(await db.InvoiceItems.AsNoTracking()
+                .Where(l => l.InvoiceId == f12.Data).ToListAsync());
+            Assert.Equal(12m, row.UnitFactorToBase);
+        }
+        Assert.Equal(12m, await AvailableAsync(seed.ProductId));
+
+        // كرتون ثانٍ بمعامل 12 مرفوض — بركة 12.0001 لا تُستعار ولو اقترب المعاملان
+        var f12Again = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1m, "كرتون", 12m);
+        Assert.False(f12Again.IsSuccess);
+        Assert.Equal(12m, await AvailableAsync(seed.ProductId));
+
+        // معامل 12.1 لا يطابق أي لقطة (لا دمج ضمن التسامح) — والرسالة تسرد المخزن
+        var f121 = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 1m, "كرتون", 12.1m);
+        Assert.False(f121.IsSuccess);
+        Assert.Contains("12.0001", f121.Message);
+
+        // ومعامل 12.0001 يُرجع من بركته الخاصة (نصف كرتون = 6 أساس)
+        var f120001 = await ReturnWithUnitAsync(seed, saleId, seed.ProductId, 0.5m, "كرتون", 12.0001m);
+        Assert.True(f120001.IsSuccess, f120001.Message);
+        await using (var db = _fx.CreateContext())
+        {
+            var row = Assert.Single(await db.InvoiceItems.AsNoTracking()
+                .Where(l => l.InvoiceId == f120001.Data).ToListAsync());
+            Assert.Equal(12.0001m, row.UnitFactorToBase);
+            Assert.Equal(6m, row.Quantity);
+        }
+        Assert.Equal(18m, await AvailableAsync(seed.ProductId)); // 12 + 6 — بركتان منفصلتان
+    }
+
+    // ══ 11) معامل مفقود (null) ومع أكثر من لقطة بنفس الاسم → رفض اللبس ══
+
+    [Fact]
+    public async Task AmbiguousNullFactor_TwoSameNameSnapshots_Rejected()
+    {
+        string marker = $"snap11-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int saleId = await CloseFactorsInvoiceAsync(seed);
+
+        await using var db = _fx.CreateContext();
+        var r = await new clsReturnService(db).CreateCustomerReturnAsync(new DtoReturnRequest
+        {
+            OriginalInvoiceId = saleId,
+            UserId = seed.UserId,
+            Items =
+            {
+                new DtoReturnItem
+                {
+                    ProductId = seed.ProductId, Quantity = 12m,
+                    EnteredQuantity = 1m, UnitName = "كرتون" // بلا معامل — لقطتان بنفس الاسم
+                }
+            }
+        });
+        Assert.False(r.IsSuccess);
+        Assert.Contains("دون لبس", r.Message);
+        Assert.False(await db.Invoices.AnyAsync(i => i.OriginalInvoiceId == saleId)); // بلا أي أثر جانبي
+    }
+
+    // ══ 12) معامل متقريب ولوحة كاملة: الكمية المُحلَّلة تُقرَّب إلى 12 ══
+    // ══ فالمرتجع مكتمل بلا فلس وهمي — حارس الاكتمال يحرس ما تعذّر حقنه من الطلب ══
+
+    [Fact]
+    public async Task CloseFactorFullCartonReturn_ResolvesToRoundedBase_CompletesExactly()
+    {
+        string marker = $"snap12-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        await AddUnitAsync(seed, "علبة", 12.0001m);
+        await ReceiveAsync(seed, seed.ProductId, 12m, $"B-{marker}");
+
+        // فاتورة بلقطة واحدة: سطر 12 أساس بمعامل 12.0001 — إرجاع الكرتون كاملًا
+        // يعاد حسابه من المعامل المخزن حرفيًا ثم يُقرَّب لسياسة الكميات (3 منازل)
+        int saleId;
+        await using (var db = _fx.CreateContext())
+        {
+            var invoice = new Invoice
+            {
+                Type = enInvoicesType.sale,
+                Status = enInvoicesStatus.completed,
+                PaymentStatus = enPaymentStatus.paid,
+                PartyType = 'C',
+                PartyId = seed.CustomerId,
+                UserId = seed.UserId,
+                TotalAmount = 120m,
+                DiscountAmount = 0m,
+                TaxAmount = 0m,
+                NetAmount = 120m,
+                InvoiceNumber = TestSeed.NewInvoiceNumber(),
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Invoices.Add(invoice);
+            await db.SaveChangesAsync();
+            db.InvoiceItems.Add(new InvoiceItem
+            {
+                InvoiceId = invoice.InvoiceId, ProductId = seed.ProductId,
+                Quantity = 12m, ItemPrice = 10m,
+                UnitName = "علبة", UnitFactorToBase = 12.0001m, EnteredQuantity = 1m
+            });
+            await db.SaveChangesAsync();
+            saleId = invoice.InvoiceId;
+        }
+
+        await using (var rdb = _fx.CreateContext())
+        {
+            var r = await new clsReturnService(rdb).CreateCustomerReturnAsync(new DtoReturnRequest
+            {
+                OriginalInvoiceId = saleId,
+                UserId = seed.UserId,
+                Items =
+                {
+                    new DtoReturnItem
+                    {
+                        ProductId = seed.ProductId, Quantity = 12.0001m,
+                        EnteredQuantity = 1m, UnitName = "علبة", UnitFactorToBase = 12.0001m
+                    }
+                }
+            });
+            // إعادة الحساب تقرب 1 × 12.0001 إلى 12.000 — فالطلب يكتمل على سعة
+            // السطر 12 بالضبط: لا رصيد وهمي 0.0001 يبقى بلا توزيع (ولو بقي
+            // لرصيدٍ كهذا طريق، حارس الاكتمال داخل المعاملة يفشله كاملًا)
+            Assert.True(r.IsSuccess, r.Message);
+            await using (var vdb = _fx.CreateContext())
+            {
+                var row = Assert.Single(await vdb.InvoiceItems.AsNoTracking()
+                    .Where(l => l.InvoiceId == r.Data).ToListAsync());
+                Assert.Equal(12m, row.Quantity);
+                Assert.Equal(12.0001m, row.UnitFactorToBase);
+            }
+        }
+
+        Assert.Equal(24m, await AvailableAsync(seed.ProductId)); // 12 + 12 بالضبط
+    }
+
+    // ══ 13) حارس الاكتمال مباشرةً: رصيد غير موزَّع → فشل برسالة عربية تسمّي اللقطة ══
+
+    [Fact]
+    public void EnsureAllocationsComplete_UnallocatedRemainder_ThrowsWithSnapshotAndAmount()
+    {
+        var method = typeof(clsReturnService).GetMethod("EnsureAllocationsComplete",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        Assert.NotNull(method);
+
+        var request = new (int ProductId, string? UnitName, decimal? UnitFactorToBase, decimal Quantity)[]
+        {
+            (1, "كرتون", 12m, 5m)
+        };
+        var complete = new List<(int LineIndex, int ProductId, decimal Quantity, decimal ItemPrice, decimal? ItemCost, int? BatchId, string? UnitName, decimal? UnitFactorToBase, decimal? EnteredQuantity)>
+        {
+            (0, 1, 5m, 10m, null, null, "كرتون", 12m, null)
+        };
+        // مطلوب == موزَّع → لا استثناء
+        method!.Invoke(null, new object?[] { request, complete });
+
+        // موزَّع 4 من المطلوب 5 → ReturnValidationException برسالة تسمّي اللقطة والمقدار
+        var partial = new List<(int LineIndex, int ProductId, decimal Quantity, decimal ItemPrice, decimal? ItemCost, int? BatchId, string? UnitName, decimal? UnitFactorToBase, decimal? EnteredQuantity)>
+        {
+            (0, 1, 4m, 10m, null, null, "كرتون", 12m, null)
+        };
+        var ex = Assert.Throws<System.Reflection.TargetInvocationException>(
+            () => method!.Invoke(null, new object?[] { request, partial }));
+        var inner = ex.InnerException;
+        Assert.NotNull(inner);
+        Assert.Equal("ReturnValidationException", inner!.GetType().Name);
+        Assert.Contains("الموزَّع", inner.Message);
+        Assert.Contains("4", inner.Message);
+        Assert.Contains("5", inner.Message);
+    }
+
+    // ═════════════════════════════════════════════════
+    // مرتجع المورد — تغطية لقطة الوحدة بنفس قواعد مرتجع العميل
+    // ═════════════════════════════════════════════════
+
+    /// <summary>شراء مختلط على دفعة واحدة: 1 كرتون (معامل 12) + 3 حبات أساس —
+    /// سطران على الدفعة نفسها بتكلفة أساس 10. الإجمالي 150 بلا دفع.</summary>
+    private async Task<int> MixedPurchaseAsync(TestSeed seed, string batch, string unitName, decimal factor)
+    {
+        await AddUnitAsync(seed, unitName, factor);
+        await using var db = _fx.CreateContext();
+        var r = await new clsPurchaseService(db).CreatePurchaseInvoiceAsync(new DtoPurchaseRequest
+        {
+            SupplierId = seed.SupplierId,
+            UserId = seed.UserId,
+            Items =
+            {
+                new DtoPurchaseItem
+                {
+                    ProductId = seed.ProductId, BatchNumber = batch,
+                    Quantity = factor, UnitCost = factor * 10m,
+                    EnteredQuantity = 1m, UnitName = unitName, UnitFactorToBase = factor
+                },
+                new DtoPurchaseItem { ProductId = seed.ProductId, BatchNumber = batch, Quantity = 3m, UnitCost = 10m }
+            }
+        });
+        Assert.True(r.IsSuccess, r.Message);
+        return r.Data;
+    }
+
+    /// <summary>مرتجع مورد بوحدة لقطة سطر الشراء الأصلي.</summary>
+    private async Task<Common.Results.Result<int>> SupplierReturnWithUnitAsync(
+        TestSeed seed, int purchaseId, int productId, decimal enteredQty, string unitName, decimal factor)
+    {
+        decimal baseQty = Math.Round(enteredQty * factor, 3, MidpointRounding.AwayFromZero);
+        await using var db = _fx.CreateContext();
+        return await new clsReturnService(db).CreateSupplierReturnAsync(new DtoReturnRequest
+        {
+            OriginalInvoiceId = purchaseId,
+            UserId = seed.UserId,
+            Items =
+            {
+                new DtoReturnItem
+                {
+                    ProductId = productId,
+                    Quantity = baseQty,
+                    EnteredQuantity = enteredQty,
+                    UnitName = unitName,
+                    UnitFactorToBase = factor
+                }
+            }
+        });
+    }
+
+    /// <summary>مرتجع مورد بوحدة الأساس.</summary>
+    private async Task<Common.Results.Result<int>> SupplierReturnBaseAsync(
+        TestSeed seed, int purchaseId, int productId, decimal qty)
+    {
+        await using var db = _fx.CreateContext();
+        return await new clsReturnService(db).CreateSupplierReturnAsync(new DtoReturnRequest
+        {
+            OriginalInvoiceId = purchaseId,
+            UserId = seed.UserId,
+            Items = { new DtoReturnItem { ProductId = productId, Quantity = qty } }
+        });
+    }
+
+    [Fact]
+    public async Task SupplierReturn_OverSnapshotRequest_Rejected_NoSideEffects()
+    {
+        string marker = $"sup1-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int purchaseId = await MixedPurchaseAsync(seed, $"PB-{marker}", "كرتون", 12m); // سعة الكرتون 12 أساس
+
+        // 1.2 كرتون = 14.4 أساس > سعة لقطة الكرتون 12 → رفض
+        var over = await SupplierReturnWithUnitAsync(seed, purchaseId, seed.ProductId, 1.2m, "كرتون", 12m);
+        Assert.False(over.IsSuccess);
+
+        Assert.Equal(15m, await AvailableAsync(seed.ProductId)); // 12 + 3 بلا تغيير
+        await using var db = _fx.CreateContext();
+        Assert.False(await db.Invoices.AnyAsync(i => i.OriginalInvoiceId == purchaseId));
+        Assert.Equal(0, await db.StockMovements.CountAsync(m => m.SourceId == purchaseId
+            && m.MovementType == enStockMovementType.supplier_return));
+    }
+
+    [Fact]
+    public async Task SupplierReturn_RepeatedPartials_TrackedPerSnapshotCapacity()
+    {
+        string marker = $"sup2-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int purchaseId = await MixedPurchaseAsync(seed, $"PB-{marker}", "كرتون", 12m);
+
+        // 0.5 كرتون = 6 أساس → نجاح (المخزون 15 − 6 = 9)
+        var half = await SupplierReturnWithUnitAsync(seed, purchaseId, seed.ProductId, 0.5m, "كرتون", 12m);
+        Assert.True(half.IsSuccess, half.Message);
+        Assert.Equal(9m, await AvailableAsync(seed.ProductId));
+
+        // 0.6 كرتون = 7.2 > المتبقي 6 → رفض
+        var over = await SupplierReturnWithUnitAsync(seed, purchaseId, seed.ProductId, 0.6m, "كرتون", 12m);
+        Assert.False(over.IsSuccess);
+
+        // الأساس الإرثي: 2 ثم 2 — الثاني مرفوض (المتبقي 1)
+        var two = await SupplierReturnBaseAsync(seed, purchaseId, seed.ProductId, 2m);
+        Assert.True(two.IsSuccess, two.Message);
+        Assert.Equal(7m, await AvailableAsync(seed.ProductId));
+
+        var overBase = await SupplierReturnBaseAsync(seed, purchaseId, seed.ProductId, 2m);
+        Assert.False(overBase.IsSuccess);
+        Assert.Equal(7m, await AvailableAsync(seed.ProductId));
+    }
+
+    [Fact]
+    public async Task SupplierReturn_MixedUnits_OneRequest_PerSnapshotRows()
+    {
+        string marker = $"sup3-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int purchaseId = await MixedPurchaseAsync(seed, $"PB-{marker}", "كرتون", 12m); // 15 أساس × 10 = 150
+
+        await using var db = _fx.CreateContext();
+        var r = await new clsReturnService(db).CreateSupplierReturnAsync(new DtoReturnRequest
+        {
+            OriginalInvoiceId = purchaseId,
+            UserId = seed.UserId,
+            Items =
+            {
+                new DtoReturnItem
+                {
+                    ProductId = seed.ProductId, Quantity = 6m,
+                    EnteredQuantity = 0.5m, UnitName = "كرتون", UnitFactorToBase = 12m
+                },
+                new DtoReturnItem { ProductId = seed.ProductId, Quantity = 2m }
+            }
+        });
+        Assert.True(r.IsSuccess, r.Message);
+
+        var ret = await db.Invoices.Include(i => i.InvoiceItems).FirstAsync(i => i.InvoiceId == r.Data);
+        Assert.Equal(2, ret.InvoiceItems.Count);
+
+        var cartonRow = ret.InvoiceItems.Single(l => l.UnitName == "كرتون");
+        Assert.Equal(6m, cartonRow.Quantity);
+        Assert.Equal(12m, cartonRow.UnitFactorToBase);
+        Assert.Equal(0.5m, cartonRow.EnteredQuantity);
+
+        var baseRow = ret.InvoiceItems.Single(l => l.UnitName == null);
+        Assert.Equal(2m, baseRow.Quantity);
+        Assert.Null(baseRow.UnitFactorToBase);
+
+        Assert.Equal(-80.00m, ret.NetAmount); // (6 + 2) × 10
+        Assert.Equal(7m, await AvailableAsync(seed.ProductId)); // 15 − 8
+    }
+
+    [Fact]
+    public async Task SupplierReturn_SharedBatch_NoCrossBorrowing_EitherDirection()
+    {
+        string marker = $"sup4-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int purchaseId = await MixedPurchaseAsync(seed, $"PB-{marker}", "كرتون", 12m);
+
+        // السطران (كرتون + حبات) على الدفعة نفسها فعلًا
+        await using (var db = _fx.CreateContext())
+        {
+            var lines = await db.InvoiceItems.AsNoTracking()
+                .Where(l => l.InvoiceId == purchaseId && l.ProductId == seed.ProductId).ToListAsync();
+            Assert.Equal(2, lines.Count);
+            Assert.Equal(lines.Select(l => l.BatchId).Distinct().Count(), 1);
+        }
+
+        // 1 كرتون → OK (يستهلك سعة الكرتون على هذه الدفعة حصرًا)
+        var carton = await SupplierReturnWithUnitAsync(seed, purchaseId, seed.ProductId, 1m, "كرتون", 12m);
+        Assert.True(carton.IsSuccess, carton.Message);
+        Assert.Equal(3m, await AvailableAsync(seed.ProductId)); // 15 − 12
+
+        // 0.1 كرتون مرفوضة رغم بقاء 3 حبات أساس على الدفعة نفسها
+        var overCarton = await SupplierReturnWithUnitAsync(seed, purchaseId, seed.ProductId, 0.1m, "كرتون", 12m);
+        Assert.False(overCarton.IsSuccess);
+        Assert.Equal(3m, await AvailableAsync(seed.ProductId)); // بلا تغيير
+
+        // والحبات ما زالت محصورة بسعتها 3: 2 OK ثم 2 مرفوضة
+        var two = await SupplierReturnBaseAsync(seed, purchaseId, seed.ProductId, 2m);
+        Assert.True(two.IsSuccess, two.Message);
+        Assert.Equal(1m, await AvailableAsync(seed.ProductId));
+
+        var overBase = await SupplierReturnBaseAsync(seed, purchaseId, seed.ProductId, 2m);
+        Assert.False(overBase.IsSuccess);
+        Assert.Equal(1m, await AvailableAsync(seed.ProductId)); // بلا تغيير
+    }
 }

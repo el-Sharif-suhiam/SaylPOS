@@ -186,6 +186,9 @@ namespace Sayl.Core.Services
 
                 var returnedByBatch = await GetReturnedQuantitiesByBatchAsync(originalInvoice.InvoiceId, enInvoicesType.customer_return);
                 var allocations = AllocateAcrossOriginalLines(originalInvoice.InvoiceItems, GroupRequestItemsByUnit(request.Items), returnedByBatch);
+                // حارس الاكتمال: المطلوب لكل مفتاح لقطة موزَّع بالكامل قبل أي كتابة
+                // — فشل التوزيع تراجع كامل بلا أثر جانبي
+                EnsureAllocationsComplete(GroupRequestItemsByUnit(request.Items), allocations);
                 decimal rawRefund = allocations.Sum(a => a.ItemPrice * a.Quantity) * netRatio;
                 // تقريب واحد نهائي — لا تقارب متسلسل يتراكم خطؤه
                 decimal total = Math.Round(rawRefund, 2, MidpointRounding.AwayFromZero);
@@ -381,6 +384,9 @@ namespace Sayl.Core.Services
 
                 var returnedByBatchSup = await GetReturnedQuantitiesByBatchAsync(originalInvoice.InvoiceId, enInvoicesType.supplier_return);
                 var allocationsSup = AllocateAcrossOriginalLines(originalInvoice.InvoiceItems, GroupRequestItemsByUnit(request.Items), returnedByBatchSup);
+                // حارس الاكتمال: المطلوب لكل مفتاح لقطة موزَّع بالكامل قبل أي كتابة
+                // — فشل التوزيع تراجع كامل بلا أثر جانبي (نفس مرتجع العميل)
+                EnsureAllocationsComplete(GroupRequestItemsByUnit(request.Items), allocationsSup);
                 decimal rawRefundSup = allocationsSup.Sum(a => a.ItemPrice * a.Quantity) * netRatioSup;
                 decimal total = Math.Round(rawRefundSup, 2, MidpointRounding.AwayFromZero);
 
@@ -653,34 +659,60 @@ namespace Sayl.Core.Services
                 return Result<decimal>.Ok(legacyBaseQty);
             }
 
-            // ── إرجاع بوحدة إدخال: يجب أن تطابق لقطة سطر أصلي (اسم + معامل ضمن التسامح) ──
+            // ── إرجاع بوحدة إدخال: يجب أن يطابق لقطة سطر أصلي (الاسم + المعامل المخزن حرفيًا) ──
+            // هوية اللقطة = المعامل المخزن حرفيًا: التسامح ليس له دور هنا أبدًا —
+            // لقطتان بنفس الاسم ومعاملين متقريبين (12 و12.000001) بركتان مستقلتان
+            // ولا يُدمجان مهما اقترب معاملاهما. الطلب يُحلّ إلى لقطة واحدة بلا لبس:
+            //  • المعامل المُرسل يطابق معاملًا مخزنًا واحدًا → تلك اللقطة.
+            //  • لا يطابق أي معامل مخزن → رفض (كل معامل بركة سعة مستقلة).
+            //  • معامل مفقود (null) ومع أكثر من لقطة بنفس الاسم → رفض اللبس.
             if (!hasSnapshotLines)
                 return Result<decimal>.Fail($"الفاتورة الأصلية لهذا المنتج بوحدة الأساس — لا يمكن الإرجاع بوحدة «{item.UnitName}».");
 
-            decimal itemFactor = item.UnitFactorToBase ?? 1m;
-            var matchingLines = originalLines
-                .Where(l => string.Equals(l.UnitName?.Trim(), item.UnitName.Trim(), StringComparison.Ordinal)
-                         && Math.Abs((l.UnitFactorToBase ?? 1m) - itemFactor) < UnitConversion.QuantityTolerance)
+            var nameLines = originalLines
+                .Where(l => string.Equals(l.UnitName?.Trim(), item.UnitName!.Trim(), StringComparison.Ordinal))
                 .ToList();
-            if (matchingLines.Count == 0)
-            {
-                // الاسم نفسه بمعامل مختلف = بركة سعة مستقلة — لا مطابقة
-                bool nameMatches = originalLines.Any(l => string.Equals(l.UnitName?.Trim(), item.UnitName.Trim(), StringComparison.Ordinal));
-                if (nameMatches)
-                    return Result<decimal>.Fail($"معامل تحويل الوحدة «{item.UnitName}» لا يطابق أي لقطة مخزنة على فاتورة الأصلية لهذا المنتج — كل معامل بركة سعة مستقلة.");
+            if (nameLines.Count == 0)
                 return Result<decimal>.Fail($"وحدة الإرجاع «{item.UnitName}» لا تطابق وحدة الفاتورة الأصلية لهذا المنتج.");
+
+            var storedFactors = nameLines
+                .Select(l => l.UnitFactorToBase ?? 1m)
+                .Distinct()
+                .ToList();
+
+            decimal itemFactor;
+            if (!item.UnitFactorToBase.HasValue)
+            {
+                if (storedFactors.Count > 1)
+                    return Result<decimal>.Fail(
+                        $"الوحدة «{item.UnitName}» لها أكثر من لقطة معامل على فاتورة الأصلية لهذا المنتج " +
+                        $"({string.Join("، ", storedFactors.Select(f => f.ToString("0.######")))}) — يجب إرسال المعامل المخزن حرفيًا لحلّ لقطة الإرجاع دون لبس.");
+                itemFactor = storedFactors[0];
             }
+            else if (!storedFactors.Contains(item.UnitFactorToBase.Value))
+            {
+                return Result<decimal>.Fail(
+                    $"معامل تحويل الوحدة «{item.UnitName}» لا يطابق أي لقطة مخزنة على فاتورة الأصلية لهذا المنتج " +
+                    $"— المعاملات المخزنة: {string.Join("، ", storedFactors.Select(f => f.ToString("0.######")))} — كل معامل بركة سعة مستقلة.");
+            }
+            else
+            {
+                itemFactor = item.UnitFactorToBase.Value;
+            }
+
+            var matchingLines = nameLines
+                .Where(l => (l.UnitFactorToBase ?? 1m) == itemFactor)
+                .ToList();
 
             if (!item.EnteredQuantity.HasValue || item.EnteredQuantity.Value <= 0)
                 return Result<decimal>.Fail($"الكمية المُدخلة بوحدة «{item.UnitName}» يجب أن تكون أكبر من صفر.");
 
-            // توحيد لقطة البند على القيم المخزنة — التجميع والسعة لاحقًا على
-            // مفتاح اللقطة المخزنة حصرًا (الاسم نفسه بمعامل آخر = مفتاح آخر).
+            // توحيد لقطة البند على القيم المخزنة عند الحل — التجميع والسعة
+            // والتوزيع لاحقًا على مفتاح اللقطة المخزن حصرًا (الاسم المقصّ +
+            // المعامل المخزن حرفيًا): ما بعد الحل يرى مفتاحًا كانونيًا واحدًا
+            // لا القيم المُرسلة، فمفاتيح التحقق والتوزيع متطابقة بالبناء.
             decimal storedFactor = matchingLines.First().UnitFactorToBase ?? 1m;
             string storedName = matchingLines.First().UnitName!.Trim();
-            if (!item.UnitFactorToBase.HasValue
-                || Math.Abs(item.UnitFactorToBase.Value - storedFactor) >= UnitConversion.QuantityTolerance)
-                return Result<decimal>.Fail($"معامل تحويل الوحدة «{item.UnitName}» لا يطابق لقطة الفاتورة الأصلية ({storedFactor:0.######}).");
 
             decimal recomputedBase = Math.Round(
                 item.EnteredQuantity.Value * storedFactor, 3, MidpointRounding.AwayFromZero);
@@ -788,6 +820,35 @@ namespace Sayl.Core.Services
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// حارس الاكتمال داخل معاملة Serializable: مجموع المُوزَّع على كل مفتاح
+        /// لقطة (المنتج، الاسم، المعامل) يجب أن يساوي المطلوب للمفتاح نفسه
+        /// مساواة تامة — لا تسامح. الكميات decimal ومُعاد تقريبها عند الحل
+        /// (Math.Round) فلا بقايا فائقة حسابية، وأي رصيد غير موزَّع يعني انحراف
+        /// مفاتيح بين التحقق والتوزيع أو سعة دفعة ناقصة. الفشل يرمي
+        /// ReturnValidationException برسالة عربية تسمّي اللقطة والمقدار الناقص
+        /// → تراجع كامل قبل أي كتابة تُثبَّت، بلا أي أثر جانبي.
+        /// </summary>
+        private static void EnsureAllocationsComplete(
+            IEnumerable<(int ProductId, string? UnitName, decimal? UnitFactorToBase, decimal Quantity)> groupedRequestByUnit,
+            List<(int LineIndex, int ProductId, decimal Quantity, decimal ItemPrice, decimal? ItemCost, int? BatchId, string? UnitName, decimal? UnitFactorToBase, decimal? EnteredQuantity)> allocations)
+        {
+            var allocatedByKey = allocations
+                .GroupBy(a => (a.ProductId, a.UnitName, a.UnitFactorToBase))
+                .ToDictionary(g => g.Key, g => g.Sum(a => a.Quantity));
+
+            foreach (var g in groupedRequestByUnit)
+            {
+                decimal allocated = allocatedByKey.GetValueOrDefault((g.ProductId, g.UnitName, g.UnitFactorToBase));
+                if (allocated != g.Quantity)
+                    throw new ReturnValidationException(
+                        $"تعذّر توزيع كمية المرتجع كاملةً على سطور الفاتورة الأصلية " +
+                        $"(المنتج {g.ProductId}، الوحدة {(g.UnitName == null ? "الأساس" : $"«{g.UnitName}»")}" +
+                        $"{(g.UnitFactorToBase.HasValue ? $" بمعامل {g.UnitFactorToBase.Value:0.######}" : "")}) " +
+                        $"— المطلوب {g.Quantity:0.###} والموزَّع {allocated:0.###} — أُلغي المرتجع بالكامل.");
+            }
         }
 
         private async Task<Dictionary<int, decimal>> GetReturnedQuantitiesAsync(int originalInvoiceId, enInvoicesType returnType)
