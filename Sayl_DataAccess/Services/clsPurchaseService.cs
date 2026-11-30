@@ -95,6 +95,14 @@ namespace Sayl.Core.Services
             }
 
             using var transaction = await _dbContext.Database.BeginTransactionAsync();
+
+            // قفل Shared لكل منتج أول المعاملة (نمط clsProductBaseUnitLock) — دفعات
+            // الشراء وبنودها وحركاتها لا تُدرج بوحدة أساس قديمة أثناء إعادة تسميتها.
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, request.Items.Select(i => i.ProductId));
+            if (renameLockError != null)
+                return Result<int>.Fail(renameLockError);
+
             try
             {
                 // لقطة SQL واحدة للعملية كلها (Task 2): الفاتورة وبنودها ودفعاتها

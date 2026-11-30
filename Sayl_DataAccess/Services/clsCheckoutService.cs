@@ -214,6 +214,15 @@ END";
         {
             // بدء المعاملة (Serializable لمنع بيع نفس الكمية من طرفيتين في نفس اللحظة)
             using var transaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
+            // قفل Shared لكل منتج أول المعاملة (نمط clsProductBaseUnitLock) — يُسلسل
+            // البنود/الحركات/الحجوزات مع إعادة تسمية وحدة أساس جارية فلا تُدرج
+            // صفوف بوحدة الأساس القديمة بين فحص تاريخها والتزامها.
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, request.Items.Select(i => i.ProductId));
+            if (renameLockError != null)
+                return Result<int>.Fail(renameLockError);
+
             try
             {
                 // لقطة SQL واحدة للعملية كلها (Task 2): الفاتورة وبنودها وحركاتها ودفعاتها
@@ -421,6 +430,14 @@ END";
 
             // المعاملة تحتضن الانتقال الذري: فشل أي خطوة لاحقة يعيد الحالة suspended معها
             using var transaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
+            // قفل Shared لكل منتج أول المعاملة (نمط clsProductBaseUnitLock) — خصم
+            // المخزون وحركات الإكمال لا تُدرج بوحدة أساس قديمة أثناء إعادة تسميتها.
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, invoice.InvoiceItems.Select(i => i.ProductId));
+            if (renameLockError != null)
+                return Result.Fail(renameLockError);
+
             try
             {
                 // انتقال ذري للحالة داخل المعاملة: أول من يصل يفوز — يمنع خصم المخزون مرتين

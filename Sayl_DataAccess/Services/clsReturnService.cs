@@ -148,6 +148,14 @@ namespace Sayl.Core.Services
             // Serializable يمنع إرجاعين متوازيين لنفس الفاتورة من تجاوز الكمية المسموحة
             // (إعادة فحص الكميات المرتجعة داخل المعاملة بعد أن يقفل النطاق الإدراج المتوازي)
             using var transaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
+            // قفل Shared لكل منتج أول المعاملة (نمط clsProductBaseUnitLock) — بنود
+            // المرتجع وإعادة التوريد لا تُدرج بوحدة أساس قديمة أثناء إعادة تسميتها.
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, request.Items.Select(i => i.ProductId));
+            if (renameLockError != null)
+                return Result<int>.Fail(renameLockError);
+
             try
             {
                 // VULN-05: التحقق الجلسي داخل المعاملة — درج الفعل موجود ومفتوح
@@ -358,6 +366,14 @@ namespace Sayl.Core.Services
 
             // Serializable يمنع إرجاعين متوازيين لنفس الفاتورة من تجاوز الكمية المسموحة
             using var transaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
+            // قفل Shared لكل منتج أول المعاملة (نمط clsProductBaseUnitLock) — بنود
+            // مرتجع المورد وخصم مخزونه لا يُدرجان بوحدة أساس قديمة أثناء إعادة تسميتها.
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, request.Items.Select(i => i.ProductId));
+            if (renameLockError != null)
+                return Result<int>.Fail(renameLockError);
+
             try
             {
                 // VULN-05: التحقق الجلسي داخل المعاملة — درج الفعل موجود ومفتوح

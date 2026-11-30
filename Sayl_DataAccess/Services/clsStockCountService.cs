@@ -178,6 +178,17 @@ END";
                     return Result<int>.Fail("لا توجد منتجات مخزنية نشطة للجرد.");
                 }
 
+                // قفل Shared لكل منتج في الجلسة (نمط clsProductBaseUnitLock) — أسطر
+                // الجرد لا تُنشأ لمنتج تُعاد تسمية وحدة أساسه (إعادة التسمية ترفض
+                // وجود أي سطر جرد، فلا يجوز فتح جلسة بين فحصها والتزامها).
+                string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                    _dbContext, products.Select(p => p.ProductId));
+                if (renameLockError != null)
+                {
+                    await transaction.RollbackAsync();
+                    return Result<int>.Fail(renameLockError);
+                }
+
                 // لقطة واحدة لساعة SQL تشترك فيها كل أسطر الجلسة (Task 2/5) —
                 // لقطة بدء الجلسة نفسها لا قراءة مستقلة لكل صف.
                 DateTime nowUtc = await _storeClock.GetUtcNowAsync(_dbContext);

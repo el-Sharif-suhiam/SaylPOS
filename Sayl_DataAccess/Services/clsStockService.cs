@@ -83,6 +83,14 @@ namespace Sayl.Core.Services
                 return Result.Fail("لا يمكن استلام مخزون لمنتج غير مخزني.");
 
             using var transaction = await _dbContext.Database.BeginTransactionAsync();
+
+            // قفل Shared أول المعاملة (نمط clsProductBaseUnitLock) — الدفعة والحركة
+            // والمخزون لا تُدرج بوحدة أساس قديمة أثناء إعادة تسميتها.
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, new[] { request.ProductId });
+            if (renameLockError != null)
+                return Result.Fail(renameLockError);
+
             try
             {
                 // لقطة SQL واحدة للعملية كلها (Task 2): الدفعة والمخزون والحركة
@@ -244,6 +252,14 @@ namespace Sayl.Core.Services
                 return Result.Fail("لا يمكن بيع مخزون لمنتج غير مخزني.");
 
             using var transaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
+            // قفل Shared أول المعاملة (نمط clsProductBaseUnitLock) — حركات البيع
+            // لا تُدرج بوحدة أساس قديمة أثناء إعادة تسميته.
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, new[] { productId });
+            if (renameLockError != null)
+                return Result.Fail(renameLockError);
+
             try
             {
                 // لقطة SQL واحدة للعملية (Task 2): الحركات والتحديث لحظة واحدة،
@@ -356,6 +372,15 @@ namespace Sayl.Core.Services
 
             // Serializable: التسوية قد تنقص مخزونًا — حماية من بيع/تسوية متوازية تتجاوز المتاح
             using var transaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
+            // قفل Shared أول المعاملة (نمط clsProductBaseUnitLock) — الدفعة والحركة
+            // والمخزون لا تُدرج/تُعدَّل بوحدة أساس قديمة أثناء إعادة تسميته
+            // (ترحيل الجرد يمر من هنا فهو محكوم بالقفل نفسه).
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, new[] { request.ProductId });
+            if (renameLockError != null)
+                return Result.Fail(renameLockError);
+
             try
             {
                 // لقطة SQL واحدة للعملية كلها (Task 2): الدفعة والمخزون والحركات وسجل
@@ -632,6 +657,14 @@ namespace Sayl.Core.Services
             // Serializable: فحص كمية المصدر وإعادة-فحصها داخل المعاملة —
             // يمنع نقلين متوازيين يتجاوزان كمية الدفعة المصدر
             using var transaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
+            // قفل Shared أول المعاملة (نمط clsProductBaseUnitLock) — النقل كله
+            // (الدفعة الهدف وحركتاه) داخل منتج واحد لا يمر أثناء إعادة تسمية وحدته.
+            string? renameLockError = await clsProductBaseUnitLock.AcquireSharedAsync(
+                _dbContext, new[] { sourceBatch.ProductId });
+            if (renameLockError != null)
+                return Result.Fail(renameLockError);
+
             try
             {
                 // لقطة SQL واحدة للعملية (Task 2): الدفعة الهدف والحركتان وسجل النظام لحظة واحدة

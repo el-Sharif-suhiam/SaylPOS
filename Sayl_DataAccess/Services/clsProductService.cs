@@ -994,6 +994,11 @@ END";
                 product.Barcode = dtoProduct.Barcode.Trim();
             }
 
+            // التزامن (إكملة المرحلة 6): معاملة التسمية تُفتح لفرع تغيير الوحدة حصرًا
+            // وتُلزم حتى الحفظ الأخير — فبقية التحديثات (السعر/التكلفة/الاسم) تبقى
+            // بمعاملة واحدة كما كانت ولا جزئية تُرتكب.
+            IDbContextTransaction? renameTransaction = null;
+
             if (!string.IsNullOrWhiteSpace(dtoProduct.Unit))
             {
                 string newUnitName = dtoProduct.Unit.Trim();
@@ -1001,11 +1006,22 @@ END";
 
                 if (nameChanged)
                 {
+                    // الالتزام الذري لفحص-التسمية: Serializable + قفل تطبيقي لكل منتج (sp_getapplock Exclusive بمالك المعاملة، نمط clsPayrollService) — نطاقات Serializable وحدها لا تُغلق «لا صفوف» فيدرج كاتب حركات صفًا بوحدة الأساس القديمة بين الفحص والالتزام، والقفل المسمّى المشترك على جهة الكاتب (نمط clsProductBaseUnitLock) يمنع ذلك دون تجميع منتجات غير مرتبطة.
+                    renameTransaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
+                    string? lockError = await clsProductBaseUnitLock.AcquireExclusiveAsync(_dbContext, product.ProductId);
+                    if (lockError != null)
+                    {
+                        await renameTransaction.RollbackAsync();
+                        return Result.Fail(lockError);
+                    }
+
                     // حماية التاريخ (تكملة المرحلة 6): إعادة تسمية وحدة الأساس بعد
                     // وجود فواتير/مخزون لهذا المنتج تُعيد كتابة معنى الكميات المخزنة
                     // وعرضها (InvoiceItems بوحدة الأساس لا تحمل لقطة — DisplayUnitName
                     // يُشتق من Product.Unit الحالي) فيُرفض التغيير. منتج بلا تاريخ
                     // وبلا مخزون يبقى حرّ التسمية (المرآة تُدار هنا حصرًا).
+                    // فحص التاريخ كله داخل المعاملة بعد القفل (check-then-act تحت القفل نفسه).
                     bool hasHistoryOrStock =
                         await _dbContext.InvoiceItems.AnyAsync(ii => ii.ProductId == product.ProductId)
                         || await _dbContext.Batches.AnyAsync(b => b.ProductId == product.ProductId)
@@ -1015,10 +1031,13 @@ END";
                         || await _dbContext.Inventories.AnyAsync(i => i.ProductId == product.ProductId
                             && ((i.QuantityAvailable ?? 0m) != 0m || (i.QuantityReserved ?? 0m) != 0m));
                     if (hasHistoryOrStock)
+                    {
+                        await renameTransaction.RollbackAsync();
                         return Result.Fail(
                             $"لا يمكن تغيير وحدة الأساس من «{product.Unit}» إلى «{newUnitName}» — " +
                             "هذا المنتج له فواتير أو مخزون مسجَّل بوحدة الأساس، وإعادة التسمية تُغيّر معنى " +
                             "الكميات المخزنة وعرضها التاريخي. يمكنك إضافة وحدة بديلة بالاسم الجديد أو إنشاء منتج جديد.");
+                    }
 
                     // المرحلة 3 (تكوين فقط): صف الأساس مرآة لـ Unit — إعادة تسمية الصف
                     // القائم فقط، لا إنشاء بديل (التكوين تُدار عند الإضافة/الترحيل).
@@ -1033,7 +1052,10 @@ END";
                                         && u.ProductUnitId != baseUnit.ProductUnitId
                                         && u.Name == newUnitName);
                         if (nameTaken)
+                        {
+                            await renameTransaction.RollbackAsync();
                             return Result.Fail($"لا يمكن تسمية وحدة الأساس «{newUnitName}» — الاسم مستخدم بوحدة أخرى لهذا المنتج.");
+                        }
 
                         baseUnit.Name = newUnitName;
                     }
@@ -1068,6 +1090,12 @@ END";
                 product.ReorderLevel = dtoProduct.ReorderLevel.Value;
 
             await _dbContext.SaveChangesAsync();
+
+            // ربط التسمية: الحفظ أعلاه يشمل الوحدة والمرآة وبقية الحقول معًا
+            // — الالتزام هنا يجعل فحص-التسمية-والحفظ ذرية تحت القفل.
+            if (renameTransaction != null)
+                await renameTransaction.CommitAsync();
+
             return Result.Ok("تم تحديث المنتج بنجاح.");
         }
 
