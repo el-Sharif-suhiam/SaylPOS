@@ -97,19 +97,10 @@ END";
                 // تقريب مرة واحدة عند المدخل إلى مقياس 3 منازل عشرية (سياسة الكميات العشرية)
                 item.Quantity = Math.Round(item.Quantity, 3, MidpointRounding.AwayFromZero);
 
-                // المرحلة 5: التحويل مرة واحدة لكل سطر عند حد الخدمة — إعادة
-                // حساب الكمية الأساس من وحدة الإدخال (EnteredQuantity ×
-                // UnitFactorToBase) والتحقق من التطابق ضمن التسامح. الواجهة
-                // ليست حد الثقة: وحدة غير معروفة/غير نشطة أو انحراف كمية أو
-                // معامل = رفض. الوحدة الأساس (UnitName فارغ) تتجاوز بلا لقطة.
-                var conversion = await UnitConversion.ValidateAndConvertAsync(
-                    _dbContext, item.ProductId,
-                    item.EnteredQuantity, item.UnitName, item.UnitFactorToBase,
-                    item.Quantity);
-                if (!conversion.IsSuccess)
-                    return Result<int>.Fail(conversion.Message);
-
-                item.Quantity = conversion.Data!.BaseQuantity;
+                // سباق إعادة تسمية وحدة الأساس: التحويل/التحقق الحاسم لا يُقرأ
+                // هنا (قبل المعاملة) — كله يعاد داخل المعاملة بعد قفل Shared
+                // في ExecuteCheckoutAsync، فلا تُفسَّر الكميات بتكوين قديم
+                // التزمت التسمية بين القراءة والقفل (انظر هناك).
             }
 
             // صلاحية الخصم: خصم أكبر من حد الكاشير يتطلب شاشة فواتير البيع (بت 16)
@@ -222,6 +213,30 @@ END";
                 _dbContext, request.Items.Select(i => i.ProductId));
             if (renameLockError != null)
                 return Result<int>.Fail(renameLockError);
+
+            // المرحلة 5 + سباق إعادة تسمية وحدة الأساس: التحويل الحاسم لكل سطر
+            // يعاد الآن — داخل المعاملة وبعد قفل Shared (كان يُقرأ قبل المعاملة
+            // فتلتقط تسمية التزمت بينها وبين القفل الكميات بتكوين قديم). ولقطات
+            // وحدة الأساس (UnitName فارغ) تُتحقق داخل القفل مقابل الصف الأساسي
+            // الحالي: اختلاف الاسم = طلب قديم يُرفض بلا أي أثر جانبي. الواجهة
+            // ليست حد الثقة: وحدة غير معروفة/غير نشطة أو انحراف كمية أو معامل = رفض.
+            foreach (var item in request.Items)
+            {
+                // لقطة وحدة الأساس: الاسم المُرسل يجب أن يطابق الصف الأساسي الحالي
+                var baseUnitCheck = await UnitConversion.ValidateBaseUnitSnapshotAsync(
+                    _dbContext, item.ProductId, item.BaseUnitName);
+                if (!baseUnitCheck.IsSuccess)
+                    return Result<int>.Fail(baseUnitCheck.Message);
+
+                var conversion = await UnitConversion.ValidateAndConvertAsync(
+                    _dbContext, item.ProductId,
+                    item.EnteredQuantity, item.UnitName, item.UnitFactorToBase,
+                    item.Quantity);
+                if (!conversion.IsSuccess)
+                    return Result<int>.Fail(conversion.Message);
+
+                item.Quantity = conversion.Data!.BaseQuantity;
+            }
 
             try
             {

@@ -54,26 +54,10 @@ namespace Sayl.Core.Services
                 // تقريب مرة واحدة عند المدخل إلى مقياس 3 منازل عشرية (سياسة الكميات العشرية)
                 item.Quantity = Math.Round(item.Quantity, 3, MidpointRounding.AwayFromZero);
 
-                // المرحلة 5: التحويل مرة واحدة لكل سطر عند حد الخدمة — إعادة
-                // حساب الكمية الأساس من وحدة الإدخال والتحقق من التطابق
-                // (الواجهة ليست حد الثقة). وحدة غير معروفة/غير نشطة أو انحراف
-                // كمية/معامل = رفض. الوحدة الأساس تتجاوز بلا لقطة.
-                var conversion = await UnitConversion.ValidateAndConvertAsync(
-                    _dbContext, item.ProductId,
-                    item.EnteredQuantity, item.UnitName, item.UnitFactorToBase,
-                    item.Quantity);
-                if (!conversion.IsSuccess)
-                    return Result<int>.Fail(conversion.Message);
-
-                item.Quantity = conversion.Data!.BaseQuantity;
-
-                // المرحلة 5: تكلفة وحدة الإدخال → تكلفة الوحدة الأساس (الحقيقة
-                // المخزنة على الدفعة/السطر). مثال الحافة: 115 كرتونًا بمعامل
-                // 12 → 9.5833… → 9.58 (خانتان، AwayFromZero). الكل بعد هنا
-                // (الإجماليات، الخصم، الدفعات، الحركات) بالوحدة الأساس.
-                if (conversion.Data!.Snapshot != null)
-                    item.UnitCost = UnitConversion.ConvertCostToBase(
-                        item.UnitCost, conversion.Data!.Snapshot.UnitFactorToBase);
+                // سباق إعادة تسمية وحدة الأساس: التحويل/التحقق الحاسم لا يُقرأ
+                // هنا (قبل المعاملة) — كله يعاد داخل المعاملة بعد قفل Shared
+                // أدناه، فلا تُفسَّر الكميات والتكاليف بتكوين قديم التزمت
+                // التسمية بين القراءة والقفل (انظر داخل المعاملة).
             }
 
             bool supplierExists = await _dbContext.Suppliers.AnyAsync(s => s.PartyId == request.SupplierId);
@@ -102,6 +86,34 @@ namespace Sayl.Core.Services
                 _dbContext, request.Items.Select(i => i.ProductId));
             if (renameLockError != null)
                 return Result<int>.Fail(renameLockError);
+
+            // المرحلة 5 + سباق إعادة تسمية وحدة الأساس: التحويل الحاسم لكل سطر
+            // (الكمية بالأساس وتكلفة وحدة الإدخال → تكلفة الأساس) يعاد الآن —
+            // داخل المعاملة وبعد قفل Shared (كان يُقرأ قبل المعاملة فتلتقط
+            // تسمية التزمت بينها وبين القفل الكميات/التكاليف بتكوين قديم).
+            // ولقطات وحدة الأساس تُتحقق داخل القفل مقابل الصف الأساسي الحالي:
+            // اختلاف الاسم = طلب قديم يُرفض بلا أي أثر جانبي. الكل بعد هنا
+            // (الإجماليات، الخصم، الدفعات، الحركات) بالوحدة الأساس.
+            foreach (var item in request.Items)
+            {
+                var baseUnitCheck = await UnitConversion.ValidateBaseUnitSnapshotAsync(
+                    _dbContext, item.ProductId, item.BaseUnitName);
+                if (!baseUnitCheck.IsSuccess)
+                    return Result<int>.Fail(baseUnitCheck.Message);
+
+                var conversion = await UnitConversion.ValidateAndConvertAsync(
+                    _dbContext, item.ProductId,
+                    item.EnteredQuantity, item.UnitName, item.UnitFactorToBase,
+                    item.Quantity);
+                if (!conversion.IsSuccess)
+                    return Result<int>.Fail(conversion.Message);
+
+                item.Quantity = conversion.Data!.BaseQuantity;
+
+                if (conversion.Data!.Snapshot != null)
+                    item.UnitCost = UnitConversion.ConvertCostToBase(
+                        item.UnitCost, conversion.Data!.Snapshot.UnitFactorToBase);
+            }
 
             try
             {

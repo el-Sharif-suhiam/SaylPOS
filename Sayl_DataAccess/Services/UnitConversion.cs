@@ -63,6 +63,31 @@ namespace Sayl.Core.Services
             return Result<ProductUnit?>.Ok(unit);
         }
 
+        /// <summary>سباق إعادة تسمية وحدة الأساس: التحقق داخل القفل (بعد
+        /// AcquireSharedAsync) من أن اسم وحدة الأساس كما عرضته الشاشة يطابق
+        /// الصف الأساسي الحالي — إعادة تسمية التزمت بين العرض والإرسال ⇒ طلب
+        /// قديم يُرفض برسالة عربية بلا أي أثر جانبي. الإدخال بوحدة إدخال
+        /// (UnitName مُملوء) لا يمر من هنا: تحققه معامل/وجود/نشاط داخل
+        /// ValidateAndConvertAsync على التكوين الحالي. لقطة فارغة = سلوك
+        /// قديم موثق (يقبل بلا لقطة).</summary>
+        public static async Task<Result> ValidateBaseUnitSnapshotAsync(
+            SaylDbContext dbContext, int productId, string? baseUnitName)
+        {
+            if (string.IsNullOrWhiteSpace(baseUnitName))
+                return Result.Ok();
+
+            string expected = baseUnitName.Trim();
+            var baseRow = await dbContext.ProductUnits
+                .AsNoTracking()
+                .FirstOrDefaultAsync(u => u.ProductId == productId && u.IsBase);
+
+            if (baseRow == null || !string.Equals((baseRow.Name ?? string.Empty).Trim(), expected, StringComparison.Ordinal))
+                return Result.Fail(
+                    $"وحدة الأساس تغيّرت أثناء إدخال العملية (كانت «{expected}») — أعد تحميل الشاشة وحاول مرة أخرى.");
+
+            return Result.Ok();
+        }
+
         /// <summary>التحويل مرة واحدة لكل سطر عند حد الخدمة: تُحلّ الوحدة،
         /// ويُتحقق الكمية المُدخلة (&gt; 0) ومعاملها المُرسل، ثم يُعاد حساب
         /// الأساس = Math.Round(EnteredQuantity × المعامل، 3، AwayFromZero)

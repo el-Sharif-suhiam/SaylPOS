@@ -57,23 +57,10 @@ namespace Sayl.Core.Services
             if (string.IsNullOrWhiteSpace(request.BatchNumber))
                 return Result.Fail("رقم الدفعة مطلوب.");
 
-            // المرحلة 5: التحويل مرة واحدة عند حد الخدمة — استلام بوحدة إدخال
-            // (3 كيس = 15 كجم) يعاد حسابه بالوحدة الأساس والتحقق من التطابق
-            // (الواجهة ليست حد الثقة). الدفعة/المخزون/الحركة كلها بالأساس.
-            var receiveConversion = await UnitConversion.ValidateAndConvertAsync(
-                _dbContext, request.ProductId,
-                request.EnteredQuantity, request.UnitName, request.UnitFactorToBase,
-                request.Quantity);
-            if (!receiveConversion.IsSuccess)
-                return Result.Fail(receiveConversion.Message);
-
-            request.Quantity = receiveConversion.Data!.BaseQuantity;
-
-            // المرحلة 5: تكلفة وحدة الإدخال → تكلفة الوحدة الأساس (الحقيقة
-            // المخزنة على الدفعة) — مثال الحافة: 115 بمعامل 12 → 9.58.
-            if (receiveConversion.Data!.Snapshot != null && request.UnitCost.HasValue)
-                request.UnitCost = UnitConversion.ConvertCostToBase(
-                    request.UnitCost.Value, receiveConversion.Data!.Snapshot.UnitFactorToBase);
+            // سباق إعادة تسمية وحدة الأساس: التحويل/التحقق الحاسم لا يُقرأ هنا
+            // (قبل المعاملة) — كله يعاد داخل المعاملة بعد قفل Shared أدناه،
+            // فلا تُفسَّر الكمية/التكلفة بتكوين قديم التزمت التسمية بين
+            // القراءة والقفل (انظر داخل المعاملة).
 
             var product = await _dbContext.Products.FindAsync(request.ProductId);
             if (product == null)
@@ -90,6 +77,29 @@ namespace Sayl.Core.Services
                 _dbContext, new[] { request.ProductId });
             if (renameLockError != null)
                 return Result.Fail(renameLockError);
+
+            // المرحلة 5 + سباق إعادة تسمية وحدة الأساس: التحويل الحاسم (الكمية
+            // بالأساس + تكلفة وحدة الإدخال → تكلفة الأساس) يعاد الآن — داخل
+            // المعاملة وبعد قفل Shared (كان يُقرأ قبل المعاملة فتلتقط تسمية
+            // التزمت بينها وبين القفل الكميات/التكاليف بتكوين قديم). ولقطة
+            // وحدة الأساس تُتحقق داخل القفل: اختلاف الاسم = طلب قديم يُرفض
+            // بلا أي أثر جانبي (لا دفعة ولا مخزون ولا حركة).
+            var baseUnitCheck = await UnitConversion.ValidateBaseUnitSnapshotAsync(
+                _dbContext, request.ProductId, request.BaseUnitName);
+            if (!baseUnitCheck.IsSuccess)
+                return Result.Fail(baseUnitCheck.Message);
+
+            var receiveConversion = await UnitConversion.ValidateAndConvertAsync(
+                _dbContext, request.ProductId,
+                request.EnteredQuantity, request.UnitName, request.UnitFactorToBase,
+                request.Quantity);
+            if (!receiveConversion.IsSuccess)
+                return Result.Fail(receiveConversion.Message);
+
+            request.Quantity = receiveConversion.Data!.BaseQuantity;
+            if (receiveConversion.Data!.Snapshot != null && request.UnitCost.HasValue)
+                request.UnitCost = UnitConversion.ConvertCostToBase(
+                    request.UnitCost.Value, receiveConversion.Data!.Snapshot.UnitFactorToBase);
 
             try
             {
@@ -339,17 +349,10 @@ namespace Sayl.Core.Services
             if (string.IsNullOrWhiteSpace(request.Reason))
                 return Result.Fail("سبب التسوية مطلوب.");
 
-            // المرحلة 5: التحويل مرة واحدة عند حد الخدمة — تسوية بوحدة إدخال
-            // (كيس = 5 كجم) تُعاد حسابها بالوحدة الأساس والتحقق من التطابق
-            // (الواجهة ليست حد الثقة). الجرد والحركات كلها بالوحدة الأساس.
-            var adjustConversion = await UnitConversion.ValidateAndConvertAsync(
-                _dbContext, request.ProductId,
-                request.EnteredQuantity, request.UnitName, request.UnitFactorToBase,
-                request.Quantity);
-            if (!adjustConversion.IsSuccess)
-                return Result.Fail(adjustConversion.Message);
-
-            request.Quantity = adjustConversion.Data!.BaseQuantity;
+            // سباق إعادة تسمية وحدة الأساس: التحويل/التحقق الحاسم لا يُقرأ هنا
+            // (قبل المعاملة) — كله يعاد داخل المعاملة بعد قفل Shared أدناه،
+            // فلا تُفسَّر الكمية بتكوين قديم التزمت التسمية بين القراءة
+            // والقفل (انظر داخل المعاملة).
 
             // التسوية اليدوية للمخزون تتطلب شاشة المخزون (بت 2).
             // فحص صريح للهوية الفاشلة (actorRole < 0) بنفس شكل بوابة ReceiveStockAsync —
@@ -380,6 +383,25 @@ namespace Sayl.Core.Services
                 _dbContext, new[] { request.ProductId });
             if (renameLockError != null)
                 return Result.Fail(renameLockError);
+
+            // المرحلة 5 + سباق إعادة تسمية وحدة الأساس: التحويل الحاسم يعاد
+            // الآن — داخل المعاملة وبعد قفل Shared (كان يُقرأ قبل المعاملة
+            // فتلتقط تسمية التزمت بينها وبين القفل الكمية بتكوين قديم).
+            // ولقطة وحدة الأساس تُتحقق داخل القفل: اختلاف الاسم = طلب قديم
+            // يُرفض بلا أي أثر جانبي (لا دفعة ولا مخزون ولا حركة).
+            var baseUnitCheck = await UnitConversion.ValidateBaseUnitSnapshotAsync(
+                _dbContext, request.ProductId, request.BaseUnitName);
+            if (!baseUnitCheck.IsSuccess)
+                return Result.Fail(baseUnitCheck.Message);
+
+            var adjustConversion = await UnitConversion.ValidateAndConvertAsync(
+                _dbContext, request.ProductId,
+                request.EnteredQuantity, request.UnitName, request.UnitFactorToBase,
+                request.Quantity);
+            if (!adjustConversion.IsSuccess)
+                return Result.Fail(adjustConversion.Message);
+
+            request.Quantity = adjustConversion.Data!.BaseQuantity;
 
             try
             {

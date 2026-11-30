@@ -23,6 +23,12 @@ namespace Common.DTOs.RequestModels
         /// <summary>المرحلة 5: معامل تحويل وحدة الإدخال إلى الأساس. null/1 = أساس.</summary>
         public decimal? UnitFactorToBase { get; set; }
 
+        /// <summary>سباق إعادة تسمية وحدة الأساس: اسم وحدة الأساس كما عرضته
+        /// الشاشة — للإدخال بوحدة الأساس (UnitName فارغ) حصرًا. يُتحقق داخل
+        /// القفل: اختلافه عن الصف الأساسي الحالي = طلب قديم يُرفض.
+        /// null/فارغ = سلوك قديم موثق (يقبل بلا لقطة).</summary>
+        public string? BaseUnitName { get; set; }
+
         /// <summary>تكلفة الوحدة للاستلام اليدوي (اختياري) — تُخزن على الدفعة
         /// الجديدة فتصير مصدر COGS لبيعها. null = دفعة بلا تكلفة مخزنة
         /// (يُرجع إليها Product.CostPrice وقت البيع).

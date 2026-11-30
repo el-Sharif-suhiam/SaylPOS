@@ -57,6 +57,12 @@ namespace Common.DTOs.RequestModels
         /// <summary>المرحلة 5: معامل تحويل وحدة الإدخال إلى الأساس
         /// (1 كرتون = 12 حبة أساس → 12). null/1 = وحدة أساس.</summary>
         public decimal? UnitFactorToBase { get; set; }
+
+        /// <summary>سباق إعادة تسمية وحدة الأساس: اسم وحدة الأساس كما عرضته
+        /// الشاشة لحظة الإدخال — للإدخال بوحدة الأساس (UnitName فارغ) حصرًا.
+        /// يُتحقق داخل القفل: اختلافه عن الصف الأساسي الحالي = طلب قديم يُرفض.
+        /// null/فارغ = سلوك قديم موثق (يقبل بلا لقطة).</summary>
+        public string? BaseUnitName { get; set; }
     }
 
     public class DtoPaymentInfo

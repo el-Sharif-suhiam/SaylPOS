@@ -883,7 +883,12 @@ namespace Sayl.UI.Forms
                     ExpiryDate = expiry,
                     EnteredQuantity = hasUnit ? qty : null,
                     UnitName = hasUnit ? unitName : null,
-                    UnitFactorToBase = hasUnit ? unitFactor : null
+                    UnitFactorToBase = hasUnit ? unitFactor : null,
+                    // سباق إعادة تسمية وحدة الأساس: اسم الأساس كما عُرض على السطر
+                    // (لقطة الشاشة) — الخدمة تتحقق منه داخل القفل.
+                    BaseUnitName = _unitsByProduct.TryGetValue((int)row.Tag, out var rowUnits)
+                        ? rowUnits.FirstOrDefault(u => u.IsBase)?.Name
+                        : null
                 });
             }
 

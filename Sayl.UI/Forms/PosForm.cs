@@ -1726,6 +1726,10 @@ namespace Sayl.UI.Forms
                     EnteredQuantity = i.IsBase ? null : i.Quantity,
                     UnitName = i.IsBase ? null : i.UnitName,
                     UnitFactorToBase = i.IsBase ? null : i.UnitFactor,
+                    // سباق إعادة تسمية وحدة الأساس: اسم الأساس كما عُرض على السطر
+                    // (لقطة الشاشة). القائمة الاصطناعية (ProductUnitId = 0 عند
+                    // فشل تحميل الوحدات) لا تُرسل لقطة — سلوك قديم موثق.
+                    BaseUnitName = i.Units.FirstOrDefault(u => u.IsBase && u.ProductUnitId != 0)?.Name,
                     UnitPrice = i.Price // VULN-14: snapshot سعر السلة — سعر الأساس لحظة الإضافة (لكل وحدة أساس)
                 }).ToList(),
                 DiscountPercent = DiscountPercent,

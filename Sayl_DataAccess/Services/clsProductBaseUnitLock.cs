@@ -25,7 +25,9 @@ namespace Sayl.Core.Services
         public static async Task<string?> AcquireSharedAsync(
             SaylDbContext dbContext, IEnumerable<int> productIds)
         {
-            foreach (int productId in productIds.Distinct())
+            // ترتيب ثابت تصاعديًا لمعرفات المنتجات — تعدد الأقفال بترتيب واحد
+            // يمنع الطريق المسدود بين كاتبين متوازيين يحملان مجموعات متداخلة.
+            foreach (int productId in productIds.Distinct().OrderBy(id => id))
             {
                 string? error = await AcquireAsync(dbContext, productId, "Shared");
                 if (error != null)

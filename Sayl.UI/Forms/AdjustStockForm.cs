@@ -221,7 +221,10 @@ namespace Sayl.UI.Forms
                 UserId = SessionState.CurrentUser?.UserId ?? 0,
                 EnteredQuantity = hasUnit ? qty : null,
                 UnitName = hasUnit ? selectedUnit!.Name : null,
-                UnitFactorToBase = hasUnit ? unitFactor : null
+                UnitFactorToBase = hasUnit ? unitFactor : null,
+                // سباق إعادة تسمية وحدة الأساس: اسم الأساس كما عُرض في القائمة
+                // (لقطة الشاشة) — الخدمة تتحقق منه داخل القفل.
+                BaseUnitName = _units.FirstOrDefault(u => u.IsBase)?.Name
             };
 
             bool confirmed = ConfirmationDialog.Show(this, AppLang.T("AdjustStock.Confirm.Title"),
