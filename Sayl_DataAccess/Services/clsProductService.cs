@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Security.Cryptography;
 using Common.DTOs;
 using Common.Results;
 using Common.Utils;
@@ -699,6 +701,19 @@ END";
             return false;
         }
 
+        /// <summary>هل الاستثناء قتل تعادل SQL (1205)؟ قد يقع بين جيلين متوازيين
+        /// لنفس المنتج (كلاهما يدرج ثم يقرأ مدى صفوف المنتج لتحديث المرآة) —
+        /// الضحية تعيد محاولتها كاملة بعد التراجع بدل فشل كاذب أمام المستخدم.</summary>
+        private static bool IsSqlDeadlock(DbUpdateException ex)
+        {
+            for (Exception? e = ex; e != null; e = e.InnerException)
+            {
+                if (e is Microsoft.Data.SqlClient.SqlException sql && sql.Number == 1205)
+                    return true;
+            }
+            return false;
+        }
+
         /// <summary>المرحلة 7: إضافة باركود لمنتج مرتبطًا بوحدة حلّ من وحداته.
         /// التحقق: نص مطبَّع غير فارغ، بحد 50 (عرض العمود)، منتج قائم، ووحدة
         /// تنتمي للمنتج نفسه (لا ثقة بمعرفات وحدات عبر المنتجات).
@@ -970,6 +985,125 @@ END";
                 .OrderBy(b => b.ProductBarcodeId)
                 .Select(b => (string?)b.Barcode)
                 .FirstOrDefaultAsync();
+        }
+
+        /// <summary>مولّد الرمز الداخلي: «S» + تاريخ المتجر (yyMMdd) + 5 أرقام
+        /// عشوائية تشفيرية (RandomNumberGenerator لا Random الضعيف). أحرف ASCII
+        /// فقط كي يقرأه أي ماسح عادي (Code128). ليس معرف GS1 رسميًا — رمز متجر
+        /// داخلي، والمساحة «S+أرقام» لا تتصادم مع EAN/UPC (لا حروف في EAN-13).</summary>
+        internal static string GenerateInternalBarcodeCode(DateTime storeToday, Func<string>? digitFactory = null)
+        {
+            // مُصنع الأرقام للحقن في اختبارات التصادم حصرًا — الافتراضي RNG تشفيري.
+            // الثقافة محايدة إلزامًا (مثبَّتة باختبار): على جهاز عربي تُرسم D5 بأرقام
+            // هندية ويصير الرمز غير ASCII فلا يقرأه ماسح Code128، وكذلك «yyMMdd»
+            // بلا تثبيت يخرج هجريًا هنديًا على ar-SA — الرمز معرّف آلة لا نص عرض.
+            string digits = digitFactory != null
+                ? digitFactory()
+                : RandomNumberGenerator.GetInt32(0, 100000).ToString("D5", CultureInfo.InvariantCulture);
+            return $"S{storeToday.ToString("yyMMdd", CultureInfo.InvariantCulture)}{digits}";
+        }
+
+        /// <summary>M4: توليد باركود داخلي (S + تاريخ المتجر + 5 أرقام عشوائية)
+        /// لمنتج على وحدة من وحداته. بوابة الصلاحية والتحقق مطابقان لمسار
+        /// AddProductBarcodeAsync ما عدا بوابة الوحدة المعطَّلة المضافة عمدًا
+        /// (وحدة ميتة لا يُولَّد لها رمز). التوليد يضيف صفًا فقط — لا يكتب فوق
+        /// أي رمز قائم أبدًا ولا يعطِّله ولا يُعيد توجيه مرآته: المرآة تتحدث
+        /// بقاعدتها العادية (أدنى صف نشط) بعد نجاح الإدراج فحسب. الحكم النهائي
+        /// للفريد بيد الفهرس في المحرك (2601/2627): كل محاولة إدراج داخل
+        /// معاملة قصيرة، والانتهاك الفريد في طور الإدراج = محاولة جديدة برمز
+        /// مختلف (حتى maxAttempts) — لا فحص مسبق يغني عن المحرك ولا غبار عليه.</summary>
+        public async Task<Result<int>> GenerateInternalBarcodeAsync(
+            int productId, int productUnitId, int actorUserId,
+            int maxAttempts = 5, Func<string>? codeFactory = null)
+        {
+            int actorRole = await GetUserRoleValueAsync(actorUserId);
+            if (actorRole < 0 || !AppPermissions.Has(actorRole, AppPermissions.Products))
+            {
+                await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "ProductOpDenied",
+                    $"توليد باركود داخلي للمنتج #{productId} مرفوض: يتطلب صلاحية شاشة المنتجات.");
+                return Result<int>.Fail("إدارة باركودات المنتجات تتطلب صلاحية شاشة المنتجات.");
+            }
+
+            bool productExists = await _dbContext.Products
+                .AsNoTracking()
+                .AnyAsync(p => p.ProductId == productId);
+            if (!productExists)
+                return Result<int>.Fail("المنتج غير موجود.");
+
+            bool unitBelongs = await _dbContext.ProductUnits
+                .AsNoTracking()
+                .AnyAsync(u => u.ProductUnitId == productUnitId && u.ProductId == productId);
+            if (!unitBelongs)
+                return Result<int>.Fail("الوحدة لا تنتمي لهذا المنتج.");
+
+            // وحدة معطَّلة لا يُولَّد لها رمز جديد — التوليد للوحدات الحية حصرًا
+            bool unitActive = await _dbContext.ProductUnits
+                .AsNoTracking()
+                .AnyAsync(u => u.ProductUnitId == productUnitId && u.IsActive);
+            if (!unitActive)
+                return Result<int>.Fail("وحدة الباركود معطَّلة.");
+
+            // تاريخ المتجر مرة واحدة قبل الحلقة — كل المحاولات بنفس اليوم بمعنى المحل
+            // (ساعة SQL لا ساعة الجهاز — قاعدة المنزل)، واللحظة (CreatedAt) كذلك
+            DateOnly storeToday = await _storeClock.GetStoreTodayAsync(_dbContext);
+            DateTime storeTodayDt = storeToday.ToDateTime(TimeOnly.MinValue);
+            DateTime createdAtUtc = await _storeClock.GetUtcNowAsync(_dbContext);
+
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                string code = codeFactory != null ? codeFactory() : GenerateInternalBarcodeCode(storeTodayDt);
+
+                await using var transaction = await _dbContext.Database.BeginTransactionAsync();
+                // طور الإدراج مقابل طور المرآة: انتهاك فريد في طور الإدراج = تصادم
+                // رمز يُعاد، وفي طور المرآة (فهرس Products.Barcode) = خلل لا يُخفى
+                // خلف رسالة التصادم فيُفشل صريحًا
+                bool inserted = false;
+                try
+                {
+                    var row = new ProductBarcode
+                    {
+                        ProductId = productId,
+                        ProductUnitId = productUnitId,
+                        Barcode = code,
+                        IsActive = true,
+                        CreatedAt = createdAtUtc
+                    };
+                    _dbContext.ProductBarcodes.Add(row);
+                    await _dbContext.SaveChangesAsync();
+                    inserted = true;
+
+                    // تدقيق النجاح يُكتب على سياق العملية نفسه فيُلتزم مع المعاملة
+                    clsAudit.Log(_dbContext, actorUserId, "GenerateInternalBarcode",
+                        $"توليد باركود داخلي '{code}' (#{row.ProductBarcodeId}) للمنتج رقم {productId} على الوحدة #{productUnitId}");
+
+                    // المرآة تُحسب بعد سريان الإدراج (داخل المعاملة) وتُحفظ بنفسها
+                    await RefreshBarcodeMirrorAsync(productId);
+                    await _dbContext.SaveChangesAsync();
+
+                    await transaction.CommitAsync();
+                    return Result<int>.Ok(row.ProductBarcodeId, "تم توليد الباركود الداخلي.");
+                }
+                catch (DbUpdateException ex) when ((IsBarcodeUniqueViolation(ex) && !inserted)
+                                                   || IsSqlDeadlock(ex))
+                {
+                    // تصادم فريد (أو قتل تعادل 1205 بين جيلين متوازيين): تراجع ثم
+                    // محاولة أخرى برمز مختلف — الفهرس هو السلطة، والتعادل يُعالج
+                    // كأي محاولة فاشلة يُعاد تنفيذها
+                    await transaction.RollbackAsync();
+                    _dbContext.ChangeTracker.Clear();
+                }
+                catch
+                {
+                    await transaction.RollbackAsync();
+                    _dbContext.ChangeTracker.Clear();
+                    return Result<int>.Fail("فشل توليد الباركود الداخلي.");
+                }
+            }
+
+            // نُفدت المحاولات بلا رمز فريد — رفض صريح مع تدقيق على اتصال مستقل
+            await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "GenerateInternalBarcodeExhausted",
+                $"تعذر توليد باركود فريد للمنتج رقم {productId} بعد {maxAttempts} محاولات.");
+            return Result<int>.Fail("تعذر توليد باركود فريد بعد عدة محاولات — أعد المحاولة.");
         }
 
         /// <summary>المتاح الفعلي للبيع من قاعدة البيانات لحظيًا:

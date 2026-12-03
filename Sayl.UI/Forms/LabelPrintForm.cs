@@ -15,6 +15,8 @@ namespace Sayl.UI.Forms
     {
         private TextBox _txtSearch = null!;
         private ListBox _lst = null!;
+        private ComboBox _cmbBarcode = null!;
+        private Panel _pnlBarcode = null!;
         private NumericUpDown _numQty = null!;
         private ComboBox _cmbSize = null!;
         private ComboBox _cmbPrinter = null!;
@@ -22,8 +24,10 @@ namespace Sayl.UI.Forms
         private Button _btnPrint = null!;
 
         private List<DtoProduct> _products = new();
+        private List<DtoProductBarcode> _activeBarcodes = new();
         private readonly System.Windows.Forms.Timer _searchTimer = new() { Interval = 250 };
         private int _searchSeq;
+        private int _barcodeSeq;
 
         private const string KeyPrinter = "LabelPrinter";
         private const string KeyLanguage = "LabelPrinterLanguage";
@@ -58,8 +62,13 @@ namespace Sayl.UI.Forms
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));    // البحث
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));    // القائمة
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));    // اختيار الباركود (M4 — تظهر للمنتج متعدد الباركودات فقط؛ سطر مشترك)
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 122));   // الخيارات
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));    // الأزرار
+            // (حساب التخطيط M4: صف اختيار الباركود 44px — محتوى MakeOptionRow
+            // 12+24+4 = 40 بفائض 4 — أُخذ من صف القائمة النسبي فلا يتغير مجموع
+            // النافذة 660×620: القائمة 620−24−(62+44+122+60) = 308px ≈ 8 عناصر
+            // بارتفاع 36 — والقائمة تنمو مع تمدد النافذة كعادتها.)
 
             // ── البحث ──
             var searchRow = new Panel { Dock = DockStyle.Fill, BackColor = AppTheme.Bg };
@@ -95,6 +104,14 @@ namespace Sayl.UI.Forms
             };
             _lst.DrawItem += DrawProductItem;
             _lst.DoubleClick += async (_, _) => await PrintSelectedAsync();
+            // M4: تغيّر المنتج المحدد = إعادة تحميل باركوداته النشطة (اختيار الوحدة/الرمز)
+            _lst.SelectedIndexChanged += async (_, _) => await LoadBarcodesForSelectionAsync();
+
+            // ── اختيار الباركود (M4): يظهر للمنتج ذي أكثر من باركود نشط حصرًا —
+            // الصف مشترك واحد (سطر الكومبو) بنفس هندسة صفوف الخيارات ──
+            _cmbBarcode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 320, Anchor = AnchorStyles.Left };
+            _pnlBarcode = MakeOptionRow(AppLang.T("Products.Barcodes.BarcodeLabel"), _cmbBarcode);
+            _pnlBarcode.Visible = false; // افتراضيًا مخفي — المنتج أحادي الباركود لا يراه أبدًا
 
             // ── الخيارات ──
             var options = new TableLayoutPanel
@@ -153,8 +170,9 @@ namespace Sayl.UI.Forms
 
             root.Controls.Add(searchRow, 0, 0);
             root.Controls.Add(_lst, 0, 1);
-            root.Controls.Add(options, 0, 2);
-            root.Controls.Add(bottomBar, 0, 3);
+            root.Controls.Add(_pnlBarcode, 0, 2);
+            root.Controls.Add(options, 0, 3);
+            root.Controls.Add(bottomBar, 0, 4);
 
             Controls.Add(root);
         }
@@ -259,6 +277,55 @@ namespace Sayl.UI.Forms
             }
         }
 
+        /// <summary>M4: باركودات المنتج المحدد النشطة — تظهر قائمة الاختيار
+        /// عند أكثر من باركود نشط حصرًا (المنتج أحادي/عديم الباركود يبقى
+        /// سلوكه القديم بالضبط بلا الكومبو). التحديد الافتراضي = الصف المطابق
+        /// للمرآة Products.Barcode وإلا أول صف. الحارس التسلسلي يهمل نتيجة
+        /// قديمة أضيفت بعد تحديد أحدث (نمط البحث الحي).</summary>
+        private async Task LoadBarcodesForSelectionAsync()
+        {
+            int seq = ++_barcodeSeq;
+            _activeBarcodes.Clear();
+            _cmbBarcode.Items.Clear();
+            _pnlBarcode.Visible = false;
+
+            int idx = _lst.SelectedIndex;
+            if (idx < 0 || idx >= _products.Count)
+                return;
+
+            var product = _products[idx];
+            try
+            {
+                using var scope = Program.Services.CreateScope();
+                var productService = scope.ServiceProvider.GetRequiredService<clsProductService>();
+                var res = await productService.GetProductBarcodesAsync(product.ProductId);
+                if (seq != _barcodeSeq) return;   // نتيجة قديمة — تحديد أحدث سبقها
+                if (!res.IsSuccess)
+                    return;                        // فشل سرد الباركودات = سلوك قديم (المرآة)
+
+                // النشطة حصرًا (المعطَّلة لا تحلّ إليها المسح فلا ملصق لها)
+                _activeBarcodes = (res.Data ?? new List<DtoProductBarcode>())
+                    .Where(b => b.IsActive)
+                    .ToList();
+
+                if (_activeBarcodes.Count <= 1)
+                    return;                        // صفر/واحد = بلا كومبو (كما كان)
+
+                foreach (var b in _activeBarcodes)
+                    _cmbBarcode.Items.Add(new BarcodeItem(b.Barcode, b.UnitName));
+
+                // الافتراضي: المرآة ثم أول صف — أقرب عنصر بالرمز
+                int selected = _activeBarcodes.FindIndex(b => b.Barcode == product.Barcode);
+                _cmbBarcode.SelectedIndex = selected >= 0 ? selected : 0;
+                _pnlBarcode.Visible = true;
+            }
+            catch
+            {
+                // فشل التحميل = إخفاء الكومبو (سلوك قديم بالمرآة) — لا تعطل الطباعة
+                _pnlBarcode.Visible = false;
+            }
+        }
+
         // ───────────────── طباعة ─────────────────
 
         /// <summary>الطابعة الاسمها الحقيقي (فوق التسمي المعروض) — Print To PDF/FAX استبعاد.</summary>
@@ -288,12 +355,29 @@ namespace Sayl.UI.Forms
                 return;
             }
 
+            // M4: المنتج متعدد الباركودات = الرمز والوحدة من الاختيار (ملصق مُثرى
+            // باسم المنتج والوحدة)؛ الأحادي/العديم = مسار المرآة القديم حرفيًا
+            // (بلا نص إضافي) — الحد الأدنى من الامتداد.
+            string barcode = product.Barcode!;
+            string? unitName = null;
+            string? productName = null;
+            if (_pnlBarcode.Visible && _cmbBarcode.SelectedItem is BarcodeItem item)
+            {
+                barcode = item.Barcode;
+                unitName = item.UnitName;
+                productName = product.Name;
+            }
+
             var size = LabelPrinter.PresetSizes[_cmbSize.SelectedIndex];
             var lang = _cmbLang.SelectedIndex == 1 ? LabelPrinterLanguage.EscPos : LabelPrinterLanguage.Zpl;
             int qty = (int)_numQty.Value;
             string printer = (string)_cmbPrinter.SelectedItem!;
 
-            var (ok, message) = await LabelPrinter.PrintProductBarcodeAsync(product.Barcode!, qty, size, printer, lang);
+            // المسار القديم (5 معاملات) يبقى مستدعًى كما هو — الامتداد 7 معاملات
+            // حصرًا للمنتج متعدد الباركودات (بلا نص = بايتات قديمة مطابقة)
+            var (ok, message) = productName != null
+                ? await LabelPrinter.PrintProductBarcodeAsync(barcode, qty, size, printer, lang, productName, unitName)
+                : await LabelPrinter.PrintProductBarcodeAsync(barcode, qty, size, printer, lang);
 
             // حفظ آخر الاختيارات — نجحت الطباعة أو بها باركود فعلي (إعداد تجربة الطابعة)
             await PersistChoicesAsync(printer, lang, size);
@@ -316,6 +400,13 @@ namespace Sayl.UI.Forms
             {
                 // الحفظ تحسين — الطباعة لا تتوقف بفشله
             }
+        }
+
+        /// <summary>عنصر قائمة اختيار الباركود (M4): «الرمز — اسم الوحدة» —
+        /// الرمز للطباعة والوحدة للنص المُثرى على الملصق.</summary>
+        private sealed record BarcodeItem(string Barcode, string UnitName)
+        {
+            public override string ToString() => $"{Barcode} — {UnitName}";
         }
     }
 }

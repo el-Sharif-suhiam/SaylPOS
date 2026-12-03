@@ -648,6 +648,13 @@
   "Products.Barcodes.UnitInactive": "This barcode's unit is no longer active — it cannot be edited; deactivate or delete it instead.",
   "Products.Barcodes.DeleteConfirm": "Permanently delete barcode “{0}”?",
   "Products.Barcodes.ScanHint": "Scan with the reader or type the code.",
+  "Products.Barcodes.Generate": "Generate internal barcode",
+  "Products.Barcodes.GenerateHint": "Generates an internal code (S…) distinct from manufacturer barcodes — not an official GS1 identifier.",
+  "Products.Barcodes.CopiesLabel": "Copies",
+  "Products.Barcodes.PrintAfter": "Print label after generating",
+  "Products.Barcodes.PrintLabel": "Print label",
+  "Products.Barcodes.Generated": "Internal barcode generated.",
+  "Products.Barcodes.UnitRequired": "Choose the product's unit.",
 
   "Inventory.Section.Title": "Inventory",
   "Inventory.Label.Available": "Available",

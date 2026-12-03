@@ -647,6 +647,13 @@
   "Products.Barcodes.UnitInactive": "وحدة هذا الباركود غير نشطة — لا يمكن تعديله؛ عطِّله أو احذفه.",
   "Products.Barcodes.DeleteConfirm": "حذف الباركود «{0}» نهائيًا؟",
   "Products.Barcodes.ScanHint": "امسح الباركود بالقارئ أو اكتبه يدويًا.",
+  "Products.Barcodes.Generate": "توليد باركود داخلي",
+  "Products.Barcodes.GenerateHint": "يولّد رمزًا داخليًا (S…) يميزه عن باركودات المصنع — ليس معرف GS1 رسميًا.",
+  "Products.Barcodes.CopiesLabel": "عدد النسخ",
+  "Products.Barcodes.PrintAfter": "طباعة الملصق بعد التوليد",
+  "Products.Barcodes.PrintLabel": "طباعة ملصق",
+  "Products.Barcodes.Generated": "تم توليد الباركود الداخلي.",
+  "Products.Barcodes.UnitRequired": "اختر وحدة المنتج.",
 
   "Inventory.Section.Title": "المخزون",
   "Inventory.Label.Available": "المتاح",
