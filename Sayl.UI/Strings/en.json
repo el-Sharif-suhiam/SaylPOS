@@ -655,6 +655,7 @@
   "Products.Barcodes.PrintLabel": "Print label",
   "Products.Barcodes.Generated": "Internal barcode generated.",
   "Products.Barcodes.UnitRequired": "Choose the product's unit.",
+  "Products.Barcodes.RowInactive": "This barcode is deactivated — activate it first (toggle) or delete it.",
 
   "Inventory.Section.Title": "Inventory",
   "Inventory.Label.Available": "Available",

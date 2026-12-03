@@ -654,6 +654,7 @@
   "Products.Barcodes.PrintLabel": "طباعة ملصق",
   "Products.Barcodes.Generated": "تم توليد الباركود الداخلي.",
   "Products.Barcodes.UnitRequired": "اختر وحدة المنتج.",
+  "Products.Barcodes.RowInactive": "هذا الباركود معطَّل — فعِّله أولًا (زر تفعيل) أو احذفه.",
 
   "Inventory.Section.Title": "المخزون",
   "Inventory.Label.Available": "المتاح",

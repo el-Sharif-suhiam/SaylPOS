@@ -915,12 +915,13 @@ VALUES (SCOPE_IDENTITY(), 500, 0, GETUTCDATE());
 -- مقصودًا بعد INSERT المخزون أعلاه: SCOPE_IDENTITY() في هذه الدفعة يظل
 -- معناه كما كان قبل هذه المرحلة (آخر INSERT هوية هو المخزون).
 INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive)
-SELECT p.ProductId, base.ProductUnitId, p.Barcode, 1
+SELECT p.ProductId, base.ProductUnitId, LTRIM(RTRIM(p.Barcode)) AS Barcode, 1
 FROM dbo.Products p
 JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
 WHERE p.Barcode IS NOT NULL
+  AND LTRIM(RTRIM(p.Barcode)) <> N''
   AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
-                  WHERE b.ProductId = p.ProductId AND b.Barcode = p.Barcode);
+                  WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)));
 GO
 
 -----------------------------------------------------------

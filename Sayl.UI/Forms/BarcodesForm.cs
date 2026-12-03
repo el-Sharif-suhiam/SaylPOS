@@ -370,6 +370,13 @@ namespace Sayl.UI.Forms
                 UiHelpers.ShowError(this, AppLang.T("Products.Barcodes.PickRow"));
                 return;
             }
+            // الملصق للكود الحي حصرًا — طباعة كود معطَّل تنتج ملصقًا لا يحلّ
+            // عند أي ماسح (المسار الوحيد يرفضه) — فعِّله أولًا لطباعة ملصقه
+            if (!row.IsActive)
+            {
+                UiHelpers.ShowError(this, AppLang.T("Products.Barcodes.RowInactive"));
+                return;
+            }
             await PrintLabelAsync(row.Barcode, row.UnitName, copies: 1);
         }
 
@@ -432,6 +439,13 @@ namespace Sayl.UI.Forms
             if (row == null)
             {
                 UiHelpers.ShowError(this, AppLang.T("Products.Barcodes.PickRow"));
+                return;
+            }
+            // صف معطَّل لا يُعدَّل: تعديله يضيف صفًا نشطًا جديدًا فيعيد الكود
+            // للحياة صامتًا — فعِّله أولًا (زر تفعيل) أو احذفه
+            if (!row.IsActive)
+            {
+                UiHelpers.ShowError(this, AppLang.T("Products.Barcodes.RowInactive"));
                 return;
             }
             _ = ReplaceAsync(row);
