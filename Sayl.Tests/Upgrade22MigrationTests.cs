@@ -123,6 +123,7 @@ public partial class Upgrade22MigrationTests
         ExecuteBatches(LoadScript("Upgrade_19_AnnualInvoiceNumbering.sql"));
         ExecuteBatches(LoadScript("Upgrade_20_ProductUnits.sql"));
         ExecuteBatches(LoadScript("Upgrade_21_TransactionUnitSnapshots.sql"));
+        ExecuteBatches(LoadScript("Upgrade_23_ProductBarcodes.sql"));
 
         // بذر مرجعي عبر النموذج (حالة ما قبل التحويل — أعمدة لا تزال DECIMAL)
         var options = new DbContextOptionsBuilder<SaylDbContext>()

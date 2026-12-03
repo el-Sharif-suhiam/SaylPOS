@@ -35,4 +35,7 @@ public partial class Product
 
     /// <summary>وحدات المنتج (المرحلة 3): صف الأساس المرآة القانونية لـ Unit + وحدات بديلة.</summary>
     public virtual ICollection<ProductUnit> Units { get; set; } = new List<ProductUnit>();
+
+    /// <summary>باركودات المنتج (المرحلة 5): كل رمز مرتبط بوحدة حلّ من Units — التراثي بصف الأساس.</summary>
+    public virtual ICollection<ProductBarcode> Barcodes { get; set; } = new List<ProductBarcode>();
 }

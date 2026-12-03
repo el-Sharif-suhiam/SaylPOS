@@ -206,6 +206,12 @@ namespace Sayl.UI
                         productService.EnsureQuantityColumnsDecimalAsync().GetAwaiter().GetResult();
                         quantityMigrationAttempted = false; // نجحت — ما بعدها يبقى غير حرج كالسابق
 
+                        // باركودات المنتج (ProductBarcodes + ترحيل الباركود الإرثي —
+                        // المرحلة 5): idempotent كذلك، وتشترط وجود جدول الوحدات
+                        // (اعتماد FK) فتُنادى بعد ضمانات المرحلة 3. فشلها غير حرج
+                        // كجيرانها — الإقلاع القادم يعيد المحاولة.
+                        productService.EnsureProductBarcodesSchemaAsync().GetAwaiter().GetResult();
+
                         // ساعة المتجر المركزية: المضيف يسجّل توقيته، والطرفي يقرأه —
                         // فشل الساعة حرج (fail-closed): لا يعمل البرنامج إطلاقًا على
                         // الاحتياطي الإرثي (+3) بعد إقلاع ساعة فاشل، لأن حدود اليوم

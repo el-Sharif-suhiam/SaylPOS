@@ -47,6 +47,8 @@ public partial class SaylDbContext : DbContext
 
     public virtual DbSet<ProductUnit> ProductUnits { get; set; }
 
+    public virtual DbSet<ProductBarcode> ProductBarcodes { get; set; }
+
     public virtual DbSet<Role> Roles { get; set; }
 
     public virtual DbSet<Setting> Settings { get; set; }
@@ -617,6 +619,38 @@ public partial class SaylDbContext : DbContext
                 .HasForeignKey(d => d.ProductId)
                 .OnDelete(DeleteBehavior.Restrict)
                 .HasConstraintName("FK_ProductUnits_Product");
+        });
+
+        modelBuilder.Entity<ProductBarcode>(entity =>
+        {
+            // باركودات المنتج (المرحلة 5): كل رمز مرتبط بصف وحدة — الوحدة التي
+            // يحلّ إليها المسح، والتراثي صف الأساس. الفهرس الفريد المُرشَّح
+            // يضمن ألّا يظهر الرمز النشط على منتجَين اثنين (نمط UQ_ProductUnits_Base).
+            entity.HasKey(e => e.ProductBarcodeId).HasName("PK_ProductBarcodes");
+
+            entity.HasIndex(e => e.ProductId, "IX_ProductBarcodes_Product");
+
+            entity.HasIndex(e => new { e.ProductId, e.Barcode }, "UQ_ProductBarcodes_Product_Barcode").IsUnique();
+
+            entity.HasIndex(e => e.Barcode, "UQ_ProductBarcodes_Barcode_Active")
+                .IsUnique()
+                .HasFilter("[IsActive] = 1");
+
+            entity.Property(e => e.ProductBarcodeId).ValueGeneratedOnAdd();
+            entity.Property(e => e.Barcode).HasMaxLength(50);
+            entity.Property(e => e.IsActive).HasDefaultValue(true);
+            entity.Property(e => e.CreatedAt).HasDefaultValueSql("(sysutcdatetime())");
+
+            // NO ACTION (Restrict): التاريخ المحاسبي يشير إلى الرمز والوحدة
+            entity.HasOne(d => d.Product).WithMany(p => p.Barcodes)
+                .HasForeignKey(d => d.ProductId)
+                .OnDelete(DeleteBehavior.Restrict)
+                .HasConstraintName("FK_ProductBarcodes_Product");
+
+            entity.HasOne(d => d.ProductUnit).WithMany()
+                .HasForeignKey(d => d.ProductUnitId)
+                .OnDelete(DeleteBehavior.Restrict)
+                .HasConstraintName("FK_ProductBarcodes_ProductUnit");
         });
 
         modelBuilder.Entity<Role>(entity =>

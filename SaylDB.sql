@@ -275,6 +275,40 @@ WHERE IsBase = 1;
 GO
 
 -----------------------------------------------------------
+-- 11c) Create ProductBarcodes
+--      باركودات متعددة لكل منتج (المرحلة 5): كل رمز مرتبط بصف
+--      ProductUnits (الوحدة التي يحلّ إليها المسح)، والتراثي =
+--      صف الأساس. النص يحفظ الأصفار البادئة (NVARCHAR لا INT).
+--      فهرس فريد مركّب (المنتج، الرمز) + فهرس فريد مُرشَّح على
+--      الرمز النشط (نمط UQ_ProductUnits_Base) + CHECK مقصوص الأطراف.
+-----------------------------------------------------------
+CREATE TABLE ProductBarcodes
+(
+    ProductBarcodeId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ProductBarcodes PRIMARY KEY,
+    ProductId INT NOT NULL,
+    ProductUnitId INT NOT NULL,              -- الوحدة التي يحلّ إليها الباركود؛ التراثي = صف الأساس
+    Barcode NVARCHAR(50) NOT NULL,           -- نص يحفظ الأصفار البادئة
+    IsActive BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsActive DEFAULT (1),
+    CreatedAt DATETIME2 CONSTRAINT DF_ProductBarcodes_CreatedAt DEFAULT (SYSUTCDATETIME()),
+
+    CONSTRAINT FK_ProductBarcodes_Product FOREIGN KEY (ProductId) REFERENCES Products(ProductId),
+    CONSTRAINT FK_ProductBarcodes_ProductUnit FOREIGN KEY (ProductUnitId) REFERENCES ProductUnits(ProductUnitId),
+    CONSTRAINT CK_ProductBarcodes_Barcode CHECK (Barcode <> N''),
+    CONSTRAINT CK_ProductBarcodes_BarcodeTrim CHECK (Barcode = LTRIM(RTRIM(Barcode))),
+    CONSTRAINT UQ_ProductBarcodes_Product_Barcode UNIQUE (ProductId, Barcode)
+);
+GO
+-- فهرس فريد مُرشَّح: الرمز النشط لا يظهر على منتجَين اثنين مطلقًا —
+-- صفوف IsActive = 0 معفاة (تاريخ مُعطَّل لا يعترض إعادة استخدام الرمز)
+CREATE UNIQUE INDEX UQ_ProductBarcodes_Barcode_Active
+ON dbo.ProductBarcodes(Barcode)
+WHERE IsActive = 1;
+GO
+
+CREATE INDEX IX_ProductBarcodes_Product ON ProductBarcodes(ProductId);
+GO
+
+-----------------------------------------------------------
 -- 12) Create Invoices
 --     Unified table for sales, purchases and returns
 -----------------------------------------------------------
@@ -875,6 +909,18 @@ VALUES (SCOPE_IDENTITY(), ISNULL(NULLIF(LTRIM(RTRIM(N'قطعة')), N''), N'وح�
 INSERT INTO Inventory (ProductId, QuantityAvailable, QuantityReserved, UpdatedAt)
 
 VALUES (SCOPE_IDENTITY(), 500, 0, GETUTCDATE());
+
+-- Upgrade_23: ترحيل الباركود الإرثي — رمز المنتج التجريبي يُربط بصف الأساس
+-- (نفس INSERT لسكربت Upgrade_23_ProductBarcodes.sql — توأم تعريفي حرفي).
+-- مقصودًا بعد INSERT المخزون أعلاه: SCOPE_IDENTITY() في هذه الدفعة يظل
+-- معناه كما كان قبل هذه المرحلة (آخر INSERT هوية هو المخزون).
+INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive)
+SELECT p.ProductId, base.ProductUnitId, p.Barcode, 1
+FROM dbo.Products p
+JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
+WHERE p.Barcode IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
+                  WHERE b.ProductId = p.ProductId AND b.Barcode = p.Barcode);
 GO
 
 -----------------------------------------------------------

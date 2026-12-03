@@ -13,7 +13,8 @@ public class DatabaseCollection : ICollectionFixture<DatabaseFixture> { }
 /// قاعدة بيانات تكامل حقيقية على LocalDB لكل رَن اختبارات:
 /// تُبنى من SaylDB.sql (مع استبدال اسم القاعدة وحذف سطر UnitCost
 /// كي يُنشئه سكربت Upgrade_11 نفسه — فيُختبر الترحيل أيضًا)،
-/// ثم يُطبَّق Upgrade_11_BatchUnitCost.sql.
+/// ثم تُطبَّق سكربتات الترقية بالترتيب من Upgrade_11 حتى
+/// Upgrade_23_ProductBarcodes كي تطابق حالة الإنتاج.
 ///
 /// السلامة:
 /// - اسم القاعدة عشوائي لكل رَن (SaylCogsTest_{hex}) فلا يتصادم رَنان متوازيان
@@ -77,6 +78,8 @@ public sealed partial class DatabaseFixture : IAsyncLifetime
             ExecuteBatches(LoadUpgrade21Script());
             // الكميات العشرية: 10 أعمدة كمية -> DECIMAL(10,3) + فحص الحجز (المرحلة 4)
             ExecuteBatches(LoadUpgrade22Script());
+            // باركودات المنتج: جدول ProductBarcodes + ترحيل الباركود الإرثي (المرحلة 5)
+            ExecuteBatches(LoadUpgrade23Script());
             // بوابة فشل-آمن: الهوية يجب أن تُتحقق قبل أن يلمس أي اختبار البيانات
             VerifyTestDatabaseIdentity();
             return Task.CompletedTask;
@@ -185,6 +188,9 @@ public sealed partial class DatabaseFixture : IAsyncLifetime
 
     private static string LoadUpgrade22Script() =>
         File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_22_QuantityColumnsDecimal.sql"));
+
+    private static string LoadUpgrade23Script() =>
+        File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_23_ProductBarcodes.sql"));
 
     /// <summary>
     /// إسقاط قاعدة اختبار بالاسم المطلوب — بعد حاجزين إلزاميين:

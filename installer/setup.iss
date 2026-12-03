@@ -71,6 +71,7 @@ Source: "staging\database\Upgrade_19_AnnualInvoiceNumbering.sql"; DestDir: "{app
 Source: "staging\database\Upgrade_20_ProductUnits.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
 Source: "staging\database\Upgrade_21_TransactionUnitSnapshots.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
 Source: "staging\database\Upgrade_22_QuantityColumnsDecimal.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
+Source: "staging\database\Upgrade_23_ProductBarcodes.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
 Source: "staging\database\xml\*"; DestDir: "{app}\Database\xml"; Flags: ignoreversion
 Source: "staging\redist\SQLEXPR_x64_ENU.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall ignoreversion
 

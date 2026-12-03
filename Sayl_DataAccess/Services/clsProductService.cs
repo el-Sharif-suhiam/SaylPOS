@@ -34,6 +34,18 @@ namespace Sayl.Core.Services
 
         private static readonly string[] ValidTypes = { "stock", "service", "manufactured" };
 
+        /// <summary>تطبيع الباركود (المرحلة 7): قصّ الأطراف فقط — لا طيّ حالة
+        /// (ترتيب القاعدة CI يجعل abc/ABC متطابقَين كما هو اليوم مع ==)، ولا
+        /// دمج فراغات داخلية، والأصفار البادئة محفوظة (نص لا رقم). الإدخال
+        /// الفارغ/الفراغي = null (لا باركود). كل مسار عام يستقبل نص باركود
+        /// يجب أن يمرّ من هنا أولًا (حلّ/إضافة/تعديل/إدارة/فحص تكرار).</summary>
+        internal static string? NormalizeBarcode(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var s = raw.Trim();
+            return s.Length == 0 ? null : s;
+        }
+
         // ═══ ترقية مخطط وحدات المنتج (المرحلة 3 — idempotent، مخطط خامل) ═══
         // جدول ProductUnits: صف أساس واحد لكل منتج (IsBase = 1, FactorToBase = 1)
         // هو المرآة القانونية لـ Product.Unit — لا سلوك جديد في هذه المرحلة.
@@ -84,6 +96,73 @@ WHERE NOT EXISTS (
         /// <summary>يضمن جدول وحدات المنتج + صفوف الأساس على أي قاعدة (قديمة أو جديدة) — يُنادى عند الإقلاع.</summary>
         public async Task EnsureProductUnitsSchemaAsync()
             => await _dbContext.Database.ExecuteSqlRawAsync(EnsureProductUnitsSchemaSql);
+
+        // ═══ ترقية باركودات المنتج (المرحلة 5 — idempotent) ═══
+        // جدول ProductBarcodes: كل رمز مرتبط بصف ProductUnits — الوحدة التي
+        // يحلّ إليها المسح (التراثي = صف الأساس)، والنص NVARCHAR يحفظ الأصفار
+        // البادئة. نفس DDL لسكربت Upgrade_23_ProductBarcodes.sql — النسختان
+        // توأمان تعريفيان يجب أن يبقيا متطابقَين حرفيًا (الأعمدة السبعة نفسها،
+        // القيود والفهارس الثلاثة بذات الأسماء، وترحيل Products.Barcode نفسه
+        // بذات الحارس) — تعديل أحدهما يُطبَّق على الآخر فورًا.
+        // دفعة واحدة بلا GO: CREATE TABLE ثم الفهارس ثم INSERT يعمل بحل
+        // الأسماء المؤجَّل (نمط EnsureProductUnitsSchemaSql). حوارا الحماية:
+        // OBJECT_ID على إنشاء الجدول، ولكل فهرس حارس sys.indexes مستقل خارج
+        // كتلة الجدول (مطابق لبنية السكربت — فهرس مفقود يُرمَّم حتى لو كان
+        // الجدول قائمًا)، وNOT EXISTS على مستوى صفوف الترحيل — إعادة التشغيل
+        // لا تلمس شيئًا ولا تكرر صفًا إرثيًا.
+        // يشترط وجود dbo.ProductUnits (المرحلة 3) — يُنادى بعد
+        // EnsureProductUnitsSchemaAsync في مسار الإقلاع (اعتماد FK).
+        // Products.Barcode وفهرساه يبقيان: مرآة كتابة-عبر للرمز النشط صاحب
+        // أدنى ProductBarcodeId (نفس نمط Product.Unit المرآة لصف الأساس).
+        public const string EnsureProductBarcodesSchemaSql = @"
+IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.ProductBarcodes
+    (
+        ProductBarcodeId INT IDENTITY(1,1) NOT NULL
+            CONSTRAINT PK_ProductBarcodes PRIMARY KEY,
+        ProductId INT NOT NULL,
+        ProductUnitId INT NOT NULL,
+        Barcode NVARCHAR(50) NOT NULL,
+        IsActive BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsActive DEFAULT (1),
+        CreatedAt DATETIME2 CONSTRAINT DF_ProductBarcodes_CreatedAt DEFAULT (SYSUTCDATETIME()),
+
+        CONSTRAINT FK_ProductBarcodes_Product FOREIGN KEY (ProductId) REFERENCES dbo.Products(ProductId),
+        CONSTRAINT FK_ProductBarcodes_ProductUnit FOREIGN KEY (ProductUnitId) REFERENCES dbo.ProductUnits(ProductUnitId),
+        CONSTRAINT CK_ProductBarcodes_Barcode CHECK (Barcode <> N''),
+        CONSTRAINT CK_ProductBarcodes_BarcodeTrim CHECK (Barcode = LTRIM(RTRIM(Barcode))),
+        CONSTRAINT UQ_ProductBarcodes_Product_Barcode UNIQUE (ProductId, Barcode)
+    );
+END
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UQ_ProductBarcodes_Barcode_Active'
+               AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
+    CREATE UNIQUE INDEX UQ_ProductBarcodes_Barcode_Active ON dbo.ProductBarcodes(Barcode) WHERE IsActive = 1;
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_ProductBarcodes_Product'
+               AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
+    CREATE INDEX IX_ProductBarcodes_Product ON dbo.ProductBarcodes(ProductId);
+
+/* ترحيل الباركود الإرثي: كل Products.Barcode غير NULL يصبح صفًا نشطًا
+   مرتبطًا بصف أساس الوحدة. قصّ الأطراف LTRIM(RTRIM) هو التطبيع الموثَّق
+   (نفس قاعدة NormalizeBarcode في الخدمة) — القيم الإرثية الملوثة
+   بالمسافات تشفى ذاتيًا بدل أن تُجهر الفهرس الفريد المُرشَّح/قيود CHECK
+   وتُجهض كل إقلاع، والباركود الفارغ فراغيًا (مثل N' ') لا صف له.
+   الحارس على مستوى الصف يمنع التكرار عند إعادة التشغيل (مقابل القيمة
+   المُقصوصة نفسها التي أُدخلت)، ومنتجات بلا صف أساس لا صف لها
+   (unreachable عبر ترتيب الإقلاع: المرحلة 3 تُكمل صف الأساس لكل منتج أولًا). */
+INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive)
+SELECT p.ProductId, base.ProductUnitId, LTRIM(RTRIM(p.Barcode)) AS Barcode, 1
+FROM dbo.Products p
+JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
+WHERE p.Barcode IS NOT NULL
+  AND LTRIM(RTRIM(p.Barcode)) <> N''
+  AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
+                  WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))";
+
+        /// <summary>يضمن جدول باركودات المنتج + ترحيل الباركود الإرثي على أي قاعدة — يُنادى عند الإقلاع بعد EnsureProductUnitsSchemaAsync.</summary>
+        public async Task EnsureProductBarcodesSchemaAsync()
+            => await _dbContext.Database.ExecuteSqlRawAsync(EnsureProductBarcodesSchemaSql);
 
         // ═══ ترقية لقطات وحدة الإدخال على InvoiceItems (المرحلة 3 — idempotent) ═══
         // أعمدة NULL فقط: الصفوف الإرثية تبقى NULL ولا تُختلق لها وحدة (لا backfill).
@@ -367,7 +446,11 @@ END";
                 // البحث إلى LIKE '%\%%' فتطابق كل الكتالوج (DoS بحث الكاشير
                 // مع استعلامات النقل الكامل أدناه).
                 string like = search.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_");
-                query = query.Where(p => p.Name.Contains(like) || (p.Barcode != null && p.Barcode.Contains(like)));
+                // المرحلة 7: البحث يمتد لباركودات المنتج النشطة (EXISTS عبر EF)
+                // — الرمز على أي وحدة يُظهر المنتج، والمرآة الإرثية كما كانت
+                query = query.Where(p => p.Name.Contains(like)
+                    || (p.Barcode != null && p.Barcode.Contains(like))
+                    || p.Barcodes.Any(b => b.IsActive && b.Barcode.Contains(like)));
             }
 
             // VULN-38: حد اختياري على مستوى SQL — كان الاستدعاء الحي في POS
@@ -412,7 +495,11 @@ END";
             if (!string.IsNullOrWhiteSpace(search))
             {
                 string like = search.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_");
-                query = query.Where(p => p.Name.Contains(like) || (p.Barcode != null && p.Barcode.Contains(like)));
+                // المرحلة 7: البحث يمتد لباركودات المنتج النشطة (EXISTS عبر EF)
+                // — الرمز على أي وحدة يُظهر المنتج، والمرآة الإرثية كما كانت
+                query = query.Where(p => p.Name.Contains(like)
+                    || (p.Barcode != null && p.Barcode.Contains(like))
+                    || p.Barcodes.Any(b => b.IsActive && b.Barcode.Contains(like)));
             }
 
             int total = await query.CountAsync();
@@ -459,30 +546,430 @@ END";
             });
         }
 
+        // ═══ المرحلة 7: مسار حلّ الباركود الوحيد + إدارة باركودات المنتج ═══
+        // كل رمز صف في ProductBarcodes مرتبط بصف ProductUnits (الوحدة التي
+        // يحلّ إليها المسح)، وProducts.Barcode مرآة كتابة-عبر للرمز النشط
+        // صاحب أدنى ProductBarcodeId (RefreshBarcodeMirrorAsync). المسح الحقيقي
+        // يقرأ ProductBarcodes حصرًا — المرآة للعرض/التوافق الإرثي فقط.
+
+        /// <summary>المسار الوحيد لحلّ الباركود (نقطة البيع والماسح): استعلام
+        /// بلا تتبّع يجلب صفوف الرمز مع منتجاتها ووحداتها، والحالات غير
+        /// الصالحة تُرفض برسائل عربية مميزة بالترتيب: مجهول ← معطَّل ← منتج
+        /// معطَّل ← وحدة معطَّلة، والصالح فقط يُنشر DtoBarcodeResolution.
+        /// الإدخال يُطبَّع أولًا (قصّ الأطراف — الأصفار البادئة محفوظة).</summary>
+        public async Task<Result<DtoBarcodeResolution>> ResolveBarcodeAsync(string? barcode)
+        {
+            string? code = NormalizeBarcode(barcode);
+            if (code == null)
+                return Result<DtoBarcodeResolution>.Fail("الباركود مطلوب.");
+
+            // الاختيار المُرتَّب إلزامي لا ترف: الصفوف المعطَّلة على منتجات أخرى
+            // معفاة من الفهرس الفريد المُرشَّح فالرمز نفسه قد يملك صفًّا معطَّلًا
+            // (منتج قديم) وصفًّا نشطًا (منتج حالي) معًا — FirstOrDefault بلا
+            // ترتيب قد يمسك المعطَّل فيرفض مسحًا صالحًا برسالة «الباركود
+            // معطَّل.» الطلب: النشط أولًا (يفوز حتمًا إن وُجد) ثم الأقدم معرفًا
+            // بين الأنداد — قاطعة ودون تقدير عشوائي للمحرك.
+            var rows = await _dbContext.ProductBarcodes
+                .Include(b => b.Product)
+                .Include(b => b.ProductUnit)
+                .AsNoTracking()
+                .Where(b => b.Barcode == code)
+                .OrderByDescending(b => b.IsActive)
+                .ThenBy(b => b.ProductBarcodeId)
+                .ToListAsync();
+            var row = rows.FirstOrDefault();
+
+            if (row == null)
+                return Result<DtoBarcodeResolution>.Fail("لا يوجد منتج بهذا الباركود.");
+
+            if (!row.IsActive)
+                return Result<DtoBarcodeResolution>.Fail("الباركود معطَّل.");
+
+            if (!row.Product.IsActive)
+                return Result<DtoBarcodeResolution>.Fail("المنتج غير نشط.");
+
+            if (!row.ProductUnit.IsActive)
+                return Result<DtoBarcodeResolution>.Fail("وحدة الباركود معطَّلة.");
+
+            return Result<DtoBarcodeResolution>.Ok(new DtoBarcodeResolution
+            {
+                ProductId = row.Product.ProductId,
+                ProductName = row.Product.Name,
+                ProductType = row.Product.Type,
+                ProductIsActive = row.Product.IsActive,
+                BasePrice = row.Product.BasePrice,
+                Unit = row.Product.Unit,
+                ProductBarcodeId = row.ProductBarcodeId,
+                Barcode = row.Barcode,
+                BarcodeIsActive = row.IsActive,
+                ProductUnitId = row.ProductUnitId,
+                UnitName = row.ProductUnit.Name,
+                UnitIsBase = row.ProductUnit.IsBase,
+                UnitFactorToBase = row.ProductUnit.FactorToBase,
+                UnitPrice = row.ProductUnit.PricePerUnit,
+                UnitIsActive = row.ProductUnit.IsActive
+            });
+        }
+
+        /// <summary>الغلاف الإرثي لمسح الباركود — يمرّ من المسار الوحيد
+        /// ResolveBarcodeAsync ويحوّل الحالة الصالحة إلى DtoProduct. الإدخال
+        /// الفارغ يُبقي رسالته الأصلية «الباركود مطلوب.» (كما كان قبل المسار
+        /// الجديد)، وبقية الحالات الفاشلة (مجهول/معطَّل/منتج معطَّل/وحدة
+        /// معطَّلة) تُطوى كلها في الرسالة الإرثية «لا يوجد منتج نشط بهذا
+        /// الباركود.» — المستدعون الإرثيون يفرّقون النجاح/الفشل فقط.
+        /// حقل Barcode في الـDTO = النص المخزن حرفيًا (مرآة الصف النشط).</summary>
         public async Task<Result<DtoProduct>> GetProductByBarcodeAsync(string barcode)
         {
+            // رسالة الفراغ الأصلية تُحفظ هنا لا في الحلّ — الغلاف يطوي كل فشل
+            // آخر في رسالة عدم الوجود، والفراغ ليس «عدم وجود» بل «لا إدخال»
             if (string.IsNullOrWhiteSpace(barcode))
                 return Result<DtoProduct>.Fail("الباركود مطلوب.");
 
-            var product = await _dbContext.Products
-                .FirstOrDefaultAsync(p => p.Barcode == barcode && p.IsActive);
-
-            if (product == null)
+            var resolution = await ResolveBarcodeAsync(barcode);
+            if (!resolution.IsSuccess || resolution.Data == null)
                 return Result<DtoProduct>.Fail("لا يوجد منتج نشط بهذا الباركود.");
 
+            var row = resolution.Data;
+
+            // CostPrice/ReorderLevel/CreatedAt محذوفة عمدًا: لا مستدعٍ لهذا
+            // الغلاف (PosForm.AddToCartAsync + consol app) يقرأها — مسح
+            // الباركود يحتاج الاسم/النوع/الوحدة/السعر/الحالة حصرًا
             return Result<DtoProduct>.Ok(new DtoProduct
             {
-                ProductId = product.ProductId,
-                Name = product.Name,
-                Barcode = product.Barcode,
-                Unit = product.Unit,
-                Type = product.Type,
-                BasePrice = product.BasePrice,
-                CostPrice = product.CostPrice,
-                ReorderLevel = product.ReorderLevel,
-                IsActive = product.IsActive,
-                CreatedAt = product.CreatedAt
+                ProductId = row.ProductId,
+                Name = row.ProductName,
+                Barcode = row.Barcode,
+                Unit = row.Unit,
+                Type = row.ProductType,
+                BasePrice = row.BasePrice,
+                IsActive = row.ProductIsActive
             });
+        }
+
+        /// <summary>كل صفوف باركود منتج (النشطة والمعطلة) لشاشة المنتج —
+        /// النشط أولًا ثم برقم الصف، والوحدة المحلَّمة محمَّلة بالاسم/المعامل/
+        /// هل هي الأساس كي لا تعيد الواجهة الاستعلام عن الوحدات منفصلًا.
+        /// مسار قراءة بلا بوابة صلاحيات — نفس GetProductUnitsAsync.</summary>
+        public async Task<Result<List<DtoProductBarcode>>> GetProductBarcodesAsync(int productId)
+        {
+            if (productId <= 0)
+                return Result<List<DtoProductBarcode>>.Fail("معرف المنتج غير صالح.");
+
+            bool productExists = await _dbContext.Products
+                .AsNoTracking()
+                .AnyAsync(p => p.ProductId == productId);
+            if (!productExists)
+                return Result<List<DtoProductBarcode>>.Fail("المنتج غير موجود.");
+
+            var rows = await _dbContext.ProductBarcodes
+                .AsNoTracking()
+                .Where(b => b.ProductId == productId)
+                .OrderByDescending(b => b.IsActive)
+                .ThenBy(b => b.ProductBarcodeId)
+                .Join(_dbContext.ProductUnits.AsNoTracking(),
+                    b => b.ProductUnitId,
+                    u => u.ProductUnitId,
+                    (b, u) => new DtoProductBarcode
+                    {
+                        ProductBarcodeId = b.ProductBarcodeId,
+                        ProductId = b.ProductId,
+                        ProductUnitId = b.ProductUnitId,
+                        Barcode = b.Barcode,
+                        IsActive = b.IsActive,
+                        UnitName = u.Name,
+                        UnitIsBase = u.IsBase,
+                        UnitFactorToBase = u.FactorToBase
+                    })
+                .ToListAsync();
+
+            return Result<List<DtoProductBarcode>>.Ok(rows);
+        }
+
+        /// <summary>هل الاستثناء نتيجة انتهاك فهرس/قيد فريد على ProductBarcodes؟
+        /// (2601 = فهرس فريد، 2627 = قيد فريد) — الفهرس هو السلطة النهائية
+        /// ضد السباقات: الفحص المسبق وحده لا يغلق طرفيتين متوازيتين.</summary>
+        private static bool IsBarcodeUniqueViolation(DbUpdateException ex)
+        {
+            for (Exception? e = ex; e != null; e = e.InnerException)
+            {
+                if (e is Microsoft.Data.SqlClient.SqlException sql
+                    && (sql.Number == 2601 || sql.Number == 2627))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>المرحلة 7: إضافة باركود لمنتج مرتبطًا بوحدة حلّ من وحداته.
+        /// التحقق: نص مطبَّع غير فارغ، بحد 50 (عرض العمود)، منتج قائم، ووحدة
+        /// تنتمي للمنتج نفسه (لا ثقة بمعرفات وحدات عبر المنتجات).
+        /// التكرار: صف نشط بالرمز على أي منتج يمنع (الفهرس الفريد المُرشَّح)،
+        /// وصف بالرمز على نفس المنتج (نشط أو معطَّل) يمنع (الفريد المركّب) —
+        /// أما الصفوف المعطَّلة على منتجات أخرى فتاريخ صافٍ لا يعترض الإضافة
+        /// (إعفاء الفهرس المُرشَّح نفسه). الفحص المسبق ثم الإدراج داخل معاملة
+        /// قصيرة والانتهاك الفريد من المحرك (2601/2627) يُحوَّل لنفس الرسالة —
+        /// الفهرس السلطة النهائية. المرآة (أدنى صف نشط) تُحدَّث بنفس الحفظ.</summary>
+        public async Task<Result<int>> AddProductBarcodeAsync(int productId, int productUnitId,
+            string? barcode, int actorUserId)
+        {
+            int actorRole = await GetUserRoleValueAsync(actorUserId);
+            if (actorRole < 0 || !AppPermissions.Has(actorRole, AppPermissions.Products))
+            {
+                await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "ProductOpDenied",
+                    $"إضافة باركود للمنتج #{productId} مرفوضة: تتطلب صلاحية شاشة المنتجات.");
+                return Result<int>.Fail("إدارة باركودات المنتجات تتطلب صلاحية شاشة المنتجات.");
+            }
+
+            string? code = NormalizeBarcode(barcode);
+            if (code == null)
+                return Result<int>.Fail("الباركود مطلوب.");
+
+            if (code.Length > 50)
+                return Result<int>.Fail("الباركود أطول من الحد المسموح (50).");
+
+            bool productExists = await _dbContext.Products
+                .AsNoTracking()
+                .AnyAsync(p => p.ProductId == productId);
+            if (!productExists)
+                return Result<int>.Fail("المنتج غير موجود.");
+
+            bool unitBelongs = await _dbContext.ProductUnits
+                .AsNoTracking()
+                .AnyAsync(u => u.ProductUnitId == productUnitId && u.ProductId == productId);
+            if (!unitBelongs)
+                return Result<int>.Fail("الوحدة لا تنتمي لهذا المنتج.");
+
+            // التكرار: صف نشط بالرمز على أي منتج يمنع، وصف بالرمز على نفس
+            // المنتج (نشط أو معطَّل) يمنع — أما الصفوف المعطَّلة على منتجات
+            // أخرى فتاريخ صافٍ لا يعترض (مطابق لإعفاء الفهرس الفريد المُرشَّح)
+            bool duplicate = await _dbContext.ProductBarcodes
+                .AsNoTracking()
+                .AnyAsync(b => b.Barcode == code
+                            && (b.IsActive || b.ProductId == productId));
+            if (duplicate)
+                return Result<int>.Fail("الباركود مستخدم لمنتج آخر.");
+
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync();
+            try
+            {
+                var row = new ProductBarcode
+                {
+                    ProductId = productId,
+                    ProductUnitId = productUnitId,
+                    Barcode = code,
+                    IsActive = true,
+                    CreatedAt = await _storeClock.GetUtcNowAsync(_dbContext)
+                };
+                _dbContext.ProductBarcodes.Add(row);
+                await _dbContext.SaveChangesAsync();
+
+                // تدقيق النجاح يُكتب على سياق العملية نفسه (نمط DeactivateProductUnitAsync)
+                // فيُلتزم مع المعاملة — تراجعها يمسحه، فلا نجاح بلا أثر ولا سجل بلا نجاح
+                clsAudit.Log(_dbContext, actorUserId, "AddProductBarcode",
+                    $"إضافة باركود '{code}' (#{row.ProductBarcodeId}) للمنتج رقم {productId} على الوحدة #{productUnitId}");
+
+                // المرآة تُحسب بعد سريان الإدراج (داخل المعاملة) وتُحفظ بنفسها
+                await RefreshBarcodeMirrorAsync(productId);
+                await _dbContext.SaveChangesAsync();
+
+                await transaction.CommitAsync();
+                return Result<int>.Ok(row.ProductBarcodeId, "تمت إضافة الباركود بنجاح.");
+            }
+            catch (DbUpdateException ex) when (IsBarcodeUniqueViolation(ex))
+            {
+                await transaction.RollbackAsync();
+                _dbContext.ChangeTracker.Clear();
+                return Result<int>.Fail("الباركود مستخدم لمنتج آخر.");
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                _dbContext.ChangeTracker.Clear();
+                return Result<int>.Fail("فشلت عملية إضافة الباركود.");
+            }
+        }
+
+        /// <summary>المرحلة 7: تعطيل باركود — مسموح دائمًا حتى لو كان آخر باركود
+        /// نشط للمنتج (منتج بلا باركودات حالة صالحة؛ الإرثي كان NULL أصلًا).
+        /// Idempotent: صف معطَّل مسبقًا = نجاح بلا عمل. إن كان الصف المعطَّل
+        /// مصدر المرآة (أدنى نشط) تُحدَّث المرآة بنفس المعاملة.</summary>
+        public async Task<Result> DeactivateProductBarcodeAsync(int productBarcodeId, int actorUserId)
+        {
+            int actorRole = await GetUserRoleValueAsync(actorUserId);
+            if (actorRole < 0 || !AppPermissions.Has(actorRole, AppPermissions.Products))
+            {
+                await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "ProductOpDenied",
+                    $"تعطيل باركود #{productBarcodeId} مرفوض: يتطلب صلاحية شاشة المنتجات.");
+                return Result.Fail("إدارة باركودات المنتجات تتطلب صلاحية شاشة المنتجات.");
+            }
+
+            var row = await _dbContext.ProductBarcodes
+                .FirstOrDefaultAsync(b => b.ProductBarcodeId == productBarcodeId);
+            if (row == null)
+                return Result.Fail("الباركود غير موجود.");
+
+            if (!row.IsActive)
+                return Result.Ok("الباركود معطَّل مسبقًا."); // idempotent
+
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync();
+            try
+            {
+                row.IsActive = false;
+
+                // تدقيق النجاح (نمط DeactivateProductUnitAsync) — يُلتزم مع المعاملة
+                clsAudit.Log(_dbContext, actorUserId, "DeactivateProductBarcode",
+                    $"تعطيل باركود '{row.Barcode}' (#{row.ProductBarcodeId}) للمنتج رقم {row.ProductId}");
+
+                await _dbContext.SaveChangesAsync();
+
+                await RefreshBarcodeMirrorAsync(row.ProductId);
+                await _dbContext.SaveChangesAsync();
+
+                await transaction.CommitAsync();
+                return Result.Ok("تم تعطيل الباركود بنجاح — لن يحلّ إليه المسح بعد الآن.");
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                _dbContext.ChangeTracker.Clear();
+                return Result.Fail("فشلت عملية تعطيل الباركود.");
+            }
+        }
+
+        /// <summary>المرحلة 7: حذف صارم لصف باركود معطَّل حصرًا — صفوف باركود
+        /// معطلة تاريخ صافٍ لا يشير إليه شيء، فالحذف آمن. الصف النشط يجب
+        /// تعطيله أولًا (دورة الحياة: لا حذف من تحت قدم المسح).</summary>
+        public async Task<Result> DeleteProductBarcodeAsync(int productBarcodeId, int actorUserId)
+        {
+            int actorRole = await GetUserRoleValueAsync(actorUserId);
+            if (actorRole < 0 || !AppPermissions.Has(actorRole, AppPermissions.Products))
+            {
+                await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "ProductOpDenied",
+                    $"حذف باركود #{productBarcodeId} مرفوض: يتطلب صلاحية شاشة المنتجات.");
+                return Result.Fail("إدارة باركودات المنتجات تتطلب صلاحية شاشة المنتجات.");
+            }
+
+            var row = await _dbContext.ProductBarcodes
+                .FirstOrDefaultAsync(b => b.ProductBarcodeId == productBarcodeId);
+            if (row == null)
+                return Result.Fail("الباركود غير موجود.");
+
+            if (row.IsActive)
+                return Result.Fail("عطِّل الباركود قبل حذفه.");
+
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync();
+            try
+            {
+                _dbContext.ProductBarcodes.Remove(row);
+
+                // تدقيق النجاح (نمط DeactivateProductUnitAsync) — يُلتزم مع المعاملة
+                clsAudit.Log(_dbContext, actorUserId, "DeleteProductBarcode",
+                    $"حذف باركود '{row.Barcode}' (#{row.ProductBarcodeId}) للمنتج رقم {row.ProductId}");
+
+                await _dbContext.SaveChangesAsync();
+
+                // الصف المحذوف معطَّل فلا يكون مصدر مرآة أبدًا — التحديث هنا
+                // أمر بالفعل (noop) ويردّ المرآة إن اختلفت لأي سبب
+                await RefreshBarcodeMirrorAsync(row.ProductId);
+                await _dbContext.SaveChangesAsync();
+
+                await transaction.CommitAsync();
+                return Result.Ok("تم حذف الباركود بنجاح.");
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                _dbContext.ChangeTracker.Clear();
+                return Result.Fail("فشلت عملية حذف الباركود.");
+            }
+        }
+
+        /// <summary>المرحلة 7: إعادة تنشيط باركود معطَّل (أو تعطيله عبر
+        /// isActive = false). التنشيط يمرّ بفحص التكرار نفسه الذي تمرّ به
+        /// الإضافة: رمز حيَزته صف آخر (نشط أو معطَّل) على منتج آخر يُرفض —
+        /// والانتهاك الفريد من المحرك داخل المعاملة يُحوَّل لنفس الرسالة.</summary>
+        public async Task<Result> SetProductBarcodeActiveAsync(int productBarcodeId, bool isActive,
+            int actorUserId)
+        {
+            int actorRole = await GetUserRoleValueAsync(actorUserId);
+            if (actorRole < 0 || !AppPermissions.Has(actorRole, AppPermissions.Products))
+            {
+                await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "ProductOpDenied",
+                    $"تغيير حالة باركود #{productBarcodeId} مرفوض: يتطلب صلاحية شاشة المنتجات.");
+                return Result.Fail("إدارة باركودات المنتجات تتطلب صلاحية شاشة المنتجات.");
+            }
+
+            var row = await _dbContext.ProductBarcodes
+                .FirstOrDefaultAsync(b => b.ProductBarcodeId == productBarcodeId);
+            if (row == null)
+                return Result.Fail("الباركود غير موجود.");
+
+            if (row.IsActive == isActive)
+                return Result.Ok(isActive ? "الباركود نشط مسبقًا." : "الباركود معطَّل مسبقًا."); // idempotent
+
+            if (isActive)
+            {
+                // فحص التكرار نفسه: صف نشط بالرمز على أي منتج، أو أي صف آخر
+                // لنفس المنتج (المركّب الفريد) — الصفوف المعطَّلة على منتجات
+                // أخرى معفاة (سماحها مصدَّق به من الفهرس المُرشَّح في المحرك)
+                bool duplicate = await _dbContext.ProductBarcodes
+                    .AsNoTracking()
+                    .AnyAsync(b => b.Barcode == row.Barcode
+                                && b.ProductBarcodeId != row.ProductBarcodeId
+                                && (b.IsActive || b.ProductId == row.ProductId));
+                if (duplicate)
+                    return Result.Fail("الباركود مستخدم لمنتج آخر.");
+            }
+
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync();
+            try
+            {
+                row.IsActive = isActive;
+
+                // تدقيق النجاح (نمط DeactivateProductUnitAsync) — يُلتزم مع المعاملة
+                clsAudit.Log(_dbContext, actorUserId,
+                    isActive ? "ActivateProductBarcode" : "DeactivateProductBarcode",
+                    $"{(isActive ? "تنشيط" : "تعطيل")} باركود '{row.Barcode}' (#{row.ProductBarcodeId}) للمنتج رقم {row.ProductId}");
+
+                await _dbContext.SaveChangesAsync();
+
+                await RefreshBarcodeMirrorAsync(row.ProductId);
+                await _dbContext.SaveChangesAsync();
+
+                await transaction.CommitAsync();
+                return Result.Ok(isActive
+                    ? "تم تنشيط الباركود بنجاح — المسح يحلّ إليه من الآن."
+                    : "تم تعطيل الباركود بنجاح — لن يحلّ إليه المسح بعد الآن.");
+            }
+            catch (DbUpdateException ex) when (IsBarcodeUniqueViolation(ex))
+            {
+                await transaction.RollbackAsync();
+                _dbContext.ChangeTracker.Clear();
+                return Result.Fail("الباركود مستخدم لمنتج آخر.");
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                _dbContext.ChangeTracker.Clear();
+                return Result.Fail("فشلت عملية تغيير حالة الباركود.");
+            }
+        }
+
+        /// <summary>صيانة المرآة (المرحلة 7): Products.Barcode = نص الصف النشط
+        /// صاحب أدنى ProductBarcodeId (ترتيب الإنشاء) — أو NULL إن لا نشط.
+        /// تُنادى بعد سريان تغيير الباركودات داخل معاملة المتدٍّع فترى الحالة
+        /// الجديدة، ثم تُحفظ بنفس المعاملة (كتابة-عبر معًا لا منفصلة).
+        /// القراءة من القاعدة داخل المعاملة تعكس تغييرات EF المحفوظة فعلًا
+        /// — لهذا تُنفَّذ الحفظة الأولى قبل النداء لا بعده.</summary>
+        private async Task RefreshBarcodeMirrorAsync(int productId)
+        {
+            var product = await _dbContext.Products
+                .FirstAsync(p => p.ProductId == productId);
+
+            product.Barcode = await _dbContext.ProductBarcodes
+                .Where(b => b.ProductId == productId && b.IsActive)
+                .OrderBy(b => b.ProductBarcodeId)
+                .Select(b => (string?)b.Barcode)
+                .FirstOrDefaultAsync();
         }
 
         /// <summary>المتاح الفعلي للبيع من قاعدة البيانات لحظيًا:
@@ -891,9 +1378,17 @@ END";
             if (dtoProduct.Type.ToLower() == "stock" && string.IsNullOrWhiteSpace(dtoProduct.Unit))
                 return Result<int>.Fail("وحدة الأساس مطلوبة للمنتجات المخزنية.");
 
-            if (!string.IsNullOrWhiteSpace(dtoProduct.Barcode))
+            // المرحلة 7: التكرار يُفحص على ProductBarcodes (نشط أو معطَّل على أي
+            // منتج) بالنص المطبَّع — العمود الإرثي Products.Barcode مجرد مرآة
+            // للصف النشط الأدنى فلم يعد مرجع التفرّد.
+            string? newBarcode = NormalizeBarcode(dtoProduct.Barcode);
+            if (newBarcode != null)
             {
-                bool barcodeExists = await _dbContext.Products.AnyAsync(p => p.Barcode == dtoProduct.Barcode);
+                if (newBarcode.Length > 50)
+                    return Result<int>.Fail("الباركود أطول من الحد المسموح (50).");
+
+                bool barcodeExists = await _dbContext.ProductBarcodes
+                    .AnyAsync(b => b.Barcode == newBarcode);
                 if (barcodeExists)
                     return Result<int>.Fail("الباركود مستخدم لمنتج آخر.");
             }
@@ -934,7 +1429,7 @@ END";
 
                 // المرحلة 3 (تكوين فقط): صف الأساس الوحيد — المرآة القانونية لـ
                 // Product.Unit (عامل 1). وحدة فارغة تأخذ الافتراضي مثل الترحيل.
-                _dbContext.ProductUnits.Add(new ProductUnit
+                var baseUnit = new ProductUnit
                 {
                     ProductId = product.ProductId,
                     Name = string.IsNullOrWhiteSpace(product.Unit) ? "وحدة" : product.Unit,
@@ -942,11 +1437,37 @@ END";
                     IsBase = true,
                     IsActive = true,
                     CreatedAt = nowUtc
-                });
+                };
+                _dbContext.ProductUnits.Add(baseUnit);
                 await _dbContext.SaveChangesAsync();
+
+                // المرحلة 7: الباركود المُدخل عند الإنشاء يصير صف ProductBarcodes
+                // مرتبطًا بصف الأساس (الوحدة التي يحلّ إليه المسح) — والتعيين
+                // أعلاه على product.Barcode هو كتابة المرآة نفسها: الصف الجديد
+                // هو الوحيد النشط للمنتج فالمرآة = رمزه حتميًا.
+                if (newBarcode != null)
+                {
+                    _dbContext.ProductBarcodes.Add(new ProductBarcode
+                    {
+                        ProductId = product.ProductId,
+                        ProductUnitId = baseUnit.ProductUnitId,
+                        Barcode = newBarcode,
+                        IsActive = true,
+                        CreatedAt = nowUtc
+                    });
+                    await _dbContext.SaveChangesAsync();
+                }
 
                 await transaction.CommitAsync();
                 return Result<int>.Ok(product.ProductId, "تمت إضافة المنتج بنجاح.");
+            }
+            catch (DbUpdateException ex) when (IsBarcodeUniqueViolation(ex))
+            {
+                // سباق باركود: إدراج متزامن لنفس الرمز (من طرفية أخرى) بين الفحص
+                // المسبق والالتزام — الفهرس الفريد المُرشَّح هو السلطة النهائية
+                // فنحوّل انتهاكه للرسالة الودّية نفسها بدل استثناء خام
+                await transaction.RollbackAsync();
+                return Result<int>.Fail("الباركود مستخدم لمنتج آخر.");
             }
             catch
             {
@@ -985,13 +1506,80 @@ END";
             if (!string.IsNullOrWhiteSpace(dtoProduct.Name))
                 product.Name = clsValidation.ValidateString(dtoProduct.Name, "Name", 100);
 
-            if (!string.IsNullOrWhiteSpace(dtoProduct.Barcode))
+            // المرحلة 7: فرع الباركود على الجدول الجديد — النص المطبَّع يُقارن
+            // بصفوف ProductBarcodes: نشط = لا عمل على الجدول (المرآة تُكتب،
+            // وقد تساوي الحالية)، معطَّل = يُعاد تنشيطه كما هو (إن كان مرتبطًا
+            // بوحدة غير أساسية تبقى وحدته كما هي عمدًا — لا تنكير وحدة
+            // بصمت: الوحدة التي يحلّ إليها الرمز جزء من معناه المحفوظ)،
+            // غير موجود = صف جديد مرتبط بوحدة الأساس الحالية للمنتج.
+            // فحص التكرار (نشط أو معطَّل على منتج آخر) برسالته نفسها، ثم
+            // صف المنتج/الباركود يُحفظون معًا في الحفظة الأخيرة ذريةً —
+            // الفهرس الفريد في القاعدة هو السلطة النهائية ضد السباق.
+            string? updateBarcode = NormalizeBarcode(dtoProduct.Barcode);
+            if (updateBarcode != null)
             {
-                bool barcodeExists = await _dbContext.Products
-                    .AnyAsync(p => p.Barcode == dtoProduct.Barcode && p.ProductId != dtoProduct.ProductId);
+                if (updateBarcode.Length > 50)
+                    return Result.Fail("الباركود أطول من الحد المسموح (50).");
+
+                bool barcodeExists = await _dbContext.ProductBarcodes
+                    .AsNoTracking()
+                    .AnyAsync(b => b.Barcode == updateBarcode
+                                && b.ProductId != dtoProduct.ProductId);
                 if (barcodeExists)
                     return Result.Fail("الباركود مستخدم لمنتج آخر.");
-                product.Barcode = dtoProduct.Barcode.Trim();
+
+                var sameCodeRow = await _dbContext.ProductBarcodes
+                    .FirstOrDefaultAsync(b => b.ProductId == dtoProduct.ProductId
+                                           && b.Barcode == updateBarcode);
+                if (sameCodeRow == null)
+                {
+                    // لا صف بهذا الرمز للمنتج: يُربط بوحدة الأساس الحالية —
+                    // لا وحدات تُختلق (غياب صف الأساس خلل تكوين يُرفض)
+                    var baseRow = await _dbContext.ProductUnits
+                        .FirstOrDefaultAsync(u => u.ProductId == product.ProductId && u.IsBase);
+                    if (baseRow == null)
+                        return Result.Fail("وحدة الأساس مطلوبة للمنتجات المخزنية.");
+
+                    _dbContext.ProductBarcodes.Add(new ProductBarcode
+                    {
+                        ProductId = product.ProductId,
+                        ProductUnitId = baseRow.ProductUnitId,
+                        Barcode = updateBarcode,
+                        IsActive = true,
+                        CreatedAt = await _storeClock.GetUtcNowAsync(_dbContext)
+                    });
+                }
+                else
+                {
+                    // نشط: لا عمل (الرمز نفسه) — معطَّل: يُعاد تنشيطه بوحدته المحفوظة
+                    sameCodeRow.IsActive = true;
+                }
+
+                // المرآة: أدنى صف نشط (ترتيب الإنشاء) معتبرًا تغييرات هذا التحديث
+                // المعلقة في المتتبع — إعادة التنشيط لم تصل القاعدة بعد فالاستعلام
+                // وحده يخطئها، والصف المُضاف أعلى الهويات فلا يكون مصدر المرآة
+                // إلا إن خلا المنتج من أي صف نشط. تُحفظ مع البقية في الحفظة
+                // الأخيرة (ذرية كالسلوك القائم: فشل لاحق يتراجع بالكامل).
+                var activeRows = await _dbContext.ProductBarcodes
+                    .Where(b => b.ProductId == product.ProductId && b.IsActive)
+                    .OrderBy(b => b.ProductBarcodeId)
+                    .Select(b => new { b.ProductBarcodeId, b.Barcode })
+                    .ToListAsync();
+                int bestId = int.MaxValue;
+                string? mirror = null;
+                if (activeRows.Count > 0)
+                {
+                    bestId = activeRows[0].ProductBarcodeId; // مرتبة تصاعديًا — الأول هو الأدنى
+                    mirror = activeRows[0].Barcode;
+                }
+                if (sameCodeRow != null && sameCodeRow.IsActive && sameCodeRow.ProductBarcodeId < bestId)
+                {
+                    bestId = sameCodeRow.ProductBarcodeId;
+                    mirror = sameCodeRow.Barcode;
+                }
+                if (mirror == null)
+                    mirror = updateBarcode; // الصف المُضاف هو الوحيد النشط للمنتج
+                product.Barcode = mirror;
             }
 
             // التزامن (إكملة المرحلة 6): معاملة التسمية تُفتح لفرع تغيير الوحدة حصرًا
@@ -1089,12 +1677,27 @@ END";
             if (dtoProduct.ReorderLevel.HasValue)
                 product.ReorderLevel = dtoProduct.ReorderLevel.Value;
 
-            await _dbContext.SaveChangesAsync();
+            try
+            {
+                await _dbContext.SaveChangesAsync();
 
-            // ربط التسمية: الحفظ أعلاه يشمل الوحدة والمرآة وبقية الحقول معًا
-            // — الالتزام هنا يجعل فحص-التسمية-والحفظ ذرية تحت القفل.
-            if (renameTransaction != null)
-                await renameTransaction.CommitAsync();
+                // ربط التسمية: الحفظ أعلاه يشمل الوحدة والمرآة وبقية الحقول معًا
+                // — الالتزام هنا يجعل فحص-التسمية-والحفظ ذرية تحت القفل.
+                if (renameTransaction != null)
+                    await renameTransaction.CommitAsync();
+            }
+            catch (DbUpdateException ex) when (IsBarcodeUniqueViolation(ex))
+            {
+                // سباق باركود: إدراج متزامن لنفس الرمز (من طرفية أخرى) بين الفحص
+                // المسبق والالتزام — الفهرس الفريد المُرشَّح هو السلطة النهائية.
+                // بلا هذا القنط يستثمر الاستثناء الخام من معالج الواجهة (async
+                // void) فيسقط التطبيق؛ نتراجع عن المعاملة المفتوحة (إن كانت
+                // معاملة التسمية قائمة) ونُرجع رسالة التكرار الودّية نفسها.
+                if (renameTransaction != null)
+                    await renameTransaction.RollbackAsync();
+                _dbContext.ChangeTracker.Clear();
+                return Result.Fail("الباركود مستخدم لمنتج آخر.");
+            }
 
             return Result.Ok("تم تحديث المنتج بنجاح.");
         }

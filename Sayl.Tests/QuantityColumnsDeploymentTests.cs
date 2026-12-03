@@ -136,6 +136,7 @@ public partial class QuantityColumnsDeploymentTests
         ExecuteBatches(LoadScript("Upgrade_19_AnnualInvoiceNumbering.sql"));
         ExecuteBatches(LoadScript("Upgrade_20_ProductUnits.sql"));
         ExecuteBatches(LoadScript("Upgrade_21_TransactionUnitSnapshots.sql"));
+        ExecuteBatches(LoadScript("Upgrade_23_ProductBarcodes.sql"));
 
         var options = new DbContextOptionsBuilder<SaylDbContext>()
             .UseSqlServer(ScratchConnectionString)

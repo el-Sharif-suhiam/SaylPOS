@@ -39,8 +39,9 @@ public class ProductUnitsSchemaTests
         $@"Server=(localdb)\MSSQLLocalDB;Database={dbName};Trusted_Connection=True;TrustServerCertificate=True";
 
     /// <summary>لقطة كتالوج طبيعية (Kind|Name|Detail) لكل كائنات المخطط
-    /// الجديدة: أعمدة/فهارس/قيود الجدول الجديد + أعمدة اللقطات والفهرس
-    /// والمفتاح الأجنبي على InvoiceItems — الترتيب حتمي فيُقارَن مباشرة.</summary>
+    /// الجديدة: أعمدة/فهارس/قيود جدولي ProductUnits وProductBarcodes +
+    /// أعمدة اللقطات والفهرس والمفتاح الأجنبي على InvoiceItems —
+    /// الترتيب حتمي فيُقارَن مباشرة.</summary>
     private static async Task<List<string>> CatalogSnapshotAsync(string dbName)
     {
         await using var cn = new SqlConnection(ConnectionStringFor(dbName));
@@ -80,6 +81,24 @@ FROM (
            CONCAT(OBJECT_NAME(fk.referenced_object_id) COLLATE DATABASE_DEFAULT, N'|', fk.delete_referential_action)
     FROM sys.foreign_keys fk
     WHERE fk.name = N'FK_ProductUnits_ProductUnitId'
+    UNION ALL
+    SELECT N'PB.Column', c.name COLLATE DATABASE_DEFAULT, CONCAT(c.max_length, N'|', c.precision, N'|', c.scale, N'|', c.is_nullable)
+    FROM sys.columns c
+    WHERE c.object_id = OBJECT_ID(N'dbo.ProductBarcodes')
+    UNION ALL
+    SELECT N'PB.Index', i.name COLLATE DATABASE_DEFAULT, CONCAT(i.is_unique, N'|', i.has_filter, N'|', i.is_primary_key, N'|', i.is_unique_constraint)
+    FROM sys.indexes i
+    WHERE i.object_id = OBJECT_ID(N'dbo.ProductBarcodes') AND i.name IS NOT NULL
+    UNION ALL
+    SELECT N'PB.Constraint', o.name COLLATE DATABASE_DEFAULT, o.type_desc COLLATE DATABASE_DEFAULT
+    FROM sys.objects o
+    WHERE o.parent_object_id = OBJECT_ID(N'dbo.ProductBarcodes')
+      AND o.type IN ('PK','UQ','C','F','D')
+    UNION ALL
+    SELECT N'PB.FK', fk.name COLLATE DATABASE_DEFAULT,
+           CONCAT(OBJECT_NAME(fk.referenced_object_id) COLLATE DATABASE_DEFAULT, N'|', fk.delete_referential_action)
+    FROM sys.foreign_keys fk
+    WHERE fk.name IN (N'FK_ProductBarcodes_Product', N'FK_ProductBarcodes_ProductUnit')
 ) t
 ORDER BY Kind, Name;";
         using var reader = await cmd.ExecuteReaderAsync();
