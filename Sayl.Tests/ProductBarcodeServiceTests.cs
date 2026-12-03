@@ -736,4 +736,94 @@ VALUES ({p2}, {base2}, N'4444000000011', 1)"));
             Assert.Equal(baseRow, y.ProductUnitId);
         }
     }
+
+    // ═══ pb-t) الحالات المجهولة: null/فراغ أبيض → رفض «الباركود مطلوب.» ═══
+    // (الحارس يسبق أي قراءة في القاعدة — بلا بذر)
+
+    [Fact]
+    public async Task Resolve_NullOrWhitespace_Fails_Required()
+    {
+        var nullCase = await ResolveAsync(null);
+        Assert.False(nullCase.IsSuccess);
+        Assert.Equal("الباركود مطلوب.", nullCase.Message);
+
+        var emptyCase = await ResolveAsync("");
+        Assert.False(emptyCase.IsSuccess);
+        Assert.Equal("الباركود مطلوب.", emptyCase.Message);
+
+        var blankCase = await ResolveAsync("   ");
+        Assert.False(blankCase.IsSuccess);
+        Assert.Equal("الباركود مطلوب.", blankCase.Message);
+    }
+
+    // ═══ pb-u) بوابات الصلاحية على عمليات CRUD الأربع: دور بلا بت شاشة
+    // المنتجات → رفض كل عملية بلا أي كتابة (نمط بوابة التوليد في المilestone 4) ═══
+
+    [Fact]
+    public async Task AuthGates_RoleWithoutProductsPermission_AllCrudRefused()
+    {
+        var seed = await SeedAsync($"pb-u-{Guid.NewGuid():N}"[..12]);
+        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+
+        // مستخدم بدور يملك بت فواتير البيع حصرًا — لا بت المنتجات
+        int actorId;
+        await using (var db = _fx.CreateContext())
+        {
+            var role = await TestSeed.GetOrCreateRoleAsync(db, Common.Utils.AppPermissions.SalesInvoices);
+            var user = new Sayl.Core.Models.User
+            {
+                Username = $"user-pb-u-{Guid.NewGuid():N}"[..40],
+                PasswordHash = "x",
+                Role = role,
+                IsActive = true
+            };
+            db.Users.Add(user);
+            await db.SaveChangesAsync();
+            actorId = user.UserId;
+        }
+
+        // إضافة باركود → رفض
+        var add = await AddBarcodeAsync(seed.ProductId, baseUnit, "7770000000017", actorId);
+        Assert.False(add.IsSuccess);
+        Assert.Contains("صلاحية", add.Message);
+
+        // صف موجود (بالفاعل المصرَّح) لاختبار بقية العمليات عليه
+        const string code = "7770000000018";
+        var pre = await AddBarcodeAsync(seed.ProductId, baseUnit, code, seed.UserId);
+        Assert.True(pre.IsSuccess, pre.Message);
+
+        // تعطيل → رفض
+        await using (var db = _fx.CreateContext())
+        {
+            var deact = await new clsProductService(db).DeactivateProductBarcodeAsync(pre.Data!, actorId);
+            Assert.False(deact.IsSuccess);
+            Assert.Contains("صلاحية", deact.Message);
+        }
+
+        // تفعيل → رفض
+        await using (var db = _fx.CreateContext())
+        {
+            var activate = await new clsProductService(db).SetProductBarcodeActiveAsync(pre.Data!, true, actorId);
+            Assert.False(activate.IsSuccess);
+            Assert.Contains("صلاحية", activate.Message);
+        }
+
+        // حذف → رفض
+        await using (var db = _fx.CreateContext())
+        {
+            var del = await new clsProductService(db).DeleteProductBarcodeAsync(pre.Data!, actorId);
+            Assert.False(del.IsSuccess);
+            Assert.Contains("صلاحية", del.Message);
+        }
+
+        // لا كتابة أية عملية مرفوضة: الصف الوحيد كما هو تمامًا (نشط)
+        Assert.Equal(1, await ProductBarcodeRowCountAsync(seed.ProductId));
+        await using (var verify = _fx.CreateContext())
+        {
+            var row = await verify.ProductBarcodes.AsNoTracking()
+                .SingleAsync(b => b.ProductId == seed.ProductId);
+            Assert.True(row.IsActive);
+            Assert.Equal(code, row.Barcode);
+        }
+    }
 }

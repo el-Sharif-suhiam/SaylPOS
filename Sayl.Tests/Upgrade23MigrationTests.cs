@@ -507,4 +507,21 @@ INSERT INTO dbo.Products (Name, Type, IsActive) VALUES (N'up23-ws', N'stock', 1)
             SafeDropScratchDatabase();
         }
     }
+
+    // ═══ التغليف: سكربت Upgrade_23 يجب أن يُنسخ إلى حزمة المثبّت ═══
+    // (نمط Installer_Includes_Upgrade11_Migration في BatchUnitCostUpgradeTests)
+
+    /// <summary>التغليف: سكربت Upgrade_23 يجب أن يُنسخ إلى حزمة المثبّت
+    /// (قائمة المصادر في build-installer.ps1 وقسم [Files] في setup.iss) —
+    /// غيابه يُثبّت قاعدة بلا جدول باركودات ولا مرآة إرثية مُرحَّلة.</summary>
+    [Fact]
+    public async Task Installer_Includes_Upgrade23_Migration()
+    {
+        string repoRoot = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..");
+        string ps1 = await File.ReadAllTextAsync(Path.Combine(repoRoot, "installer", "build-installer.ps1"));
+        string iss = await File.ReadAllTextAsync(Path.Combine(repoRoot, "installer", "setup.iss"));
+
+        Assert.Contains("Upgrade_23_ProductBarcodes.sql", ps1);
+        Assert.Contains("Upgrade_23_ProductBarcodes.sql", iss);
+    }
 }

@@ -8,7 +8,7 @@ namespace Sayl.Tests;
 
 /// <summary>
 /// Upgrade_22 — مسار النشر الفعلي: قاعدة إرثية مؤقتة تُبنى بنمط
-/// Upgrade22MigrationTests نفسه (SaylDB.sql باسم اختباري + Upgrade_11..21)
+/// Upgrade22MigrationTests نفسه (SaylDB.sql باسم اختباري + Upgrade_11..21 + 23)
 /// ثم يُرجَع الزمن إلى أعمدة INT — ويُنادى التوأم داخل الشيفرة
 /// clsProductService.EnsureQuantityColumnsDecimalAsync بنفس طريقة Program.cs
 /// (عبر الخدمة لا بتنفيذ ملف .sql مباشرة). يُثبت: الأعمدة العشرة

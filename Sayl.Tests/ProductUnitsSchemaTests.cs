@@ -110,7 +110,7 @@ ORDER BY Kind, Name;";
 
     /// <summary>تكافؤ الترقية على كائنات المرحلة 3: قاعدة تركيب جديد من
     /// SaylDB.sql كاملةً مقابل قاعدة الـfixture (المبنية بلا UnitCost ثم
-    /// رُقِّيت بسكربتات 11..21) — الكتالوج الطبيعي للكائنات الجديدة متطابق.
+    /// رُقِّيت بسكربتات 11..21 ثم 23) — الكتالوج الطبيعي للكائنات الجديدة متطابق.
     /// ويُثبت كذلك أن سكربتا 20/21 يمرّان فوق المخطط الكامل بلا فشل (noop).</summary>
     [Fact]
     public async Task UpgradeParity_FreshInstallSchema_Matches_UpgradedSchema_ForNewObjects()

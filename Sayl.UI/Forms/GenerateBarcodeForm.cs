@@ -76,11 +76,12 @@ namespace Sayl.UI.Forms
             };
 
             // ── تلميح GS1: التمييز عن باركودات المصنع (نمط تلميح ProductEditForm:
-            // TextMuted بحجم 8.5F) — سطران ضمن ارتفاع 34 ──
+            // TextMuted بحجم 8.5F) — الجملة تلتفّ لسطرين عربيين عند 360px فالارتفاع
+            // 40 لا 34 كي لا تُقصّ أعقاد الحروف في السطر الثاني ──
             var lblHint = new Label
             {
                 Text = AppLang.T("Products.Barcodes.GenerateHint"),
-                Bounds = new Rectangle(x, 182, w, 34),
+                Bounds = new Rectangle(x, 182, w, 40),
                 TextAlign = ContentAlignment.MiddleRight,
                 ForeColor = AppTheme.TextMuted,
                 Font = new Font("Segoe UI", 8.5F)

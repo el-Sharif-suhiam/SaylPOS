@@ -343,11 +343,6 @@ namespace Sayl.UI.Forms
             }
 
             var product = _products[_lst.SelectedIndex];
-            if (string.IsNullOrWhiteSpace(product.Barcode))
-            {
-                UiHelpers.ShowError(this, AppLang.T("Label.Msg.NoBarcode", product.Name));
-                return;
-            }
 
             if (_cmbPrinter.SelectedIndex < 0)
             {
@@ -358,7 +353,10 @@ namespace Sayl.UI.Forms
             // M4: المنتج متعدد الباركودات = الرمز والوحدة من الاختيار (ملصق مُثرى
             // باسم المنتج والوحدة)؛ الأحادي/العديم = مسار المرآة القديم حرفيًا
             // (بلا نص إضافي) — الحد الأدنى من الامتداد.
-            string barcode = product.Barcode!;
+            // حارس المرآة الفارغة يأتي بعد قراءة الاختيار: لو انحرفت المرآة
+            // (null) مع وجود أكواد حية اخترها العدّاد من القائمة فتُطبع —
+            // الحاجز لا يسدّ إلا عدم وجود أي رمز للطباعة فعلًا.
+            string barcode = product.Barcode ?? "";
             string? unitName = null;
             string? productName = null;
             if (_pnlBarcode.Visible && _cmbBarcode.SelectedItem is BarcodeItem item)
@@ -366,6 +364,12 @@ namespace Sayl.UI.Forms
                 barcode = item.Barcode;
                 unitName = item.UnitName;
                 productName = product.Name;
+            }
+
+            if (string.IsNullOrWhiteSpace(barcode))
+            {
+                UiHelpers.ShowError(this, AppLang.T("Label.Msg.NoBarcode", product.Name));
+                return;
             }
 
             var size = LabelPrinter.PresetSizes[_cmbSize.SelectedIndex];
