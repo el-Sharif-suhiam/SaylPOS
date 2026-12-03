@@ -1199,6 +1199,9 @@
   "StockCount.Msg.PdfFailed": "تعذر إنشاء PDF: {0}",
   "StockCount.Msg.ExcelDone": "تم إنشاء الملف:\n{0}",
   "StockCount.Msg.ExcelFailed": "تعذر إنشاء Excel: {0}",
+  "StockCount.Scan.Placeholder": "امسح باركود المنتج…",
+  "StockCount.Msg.NoSession": "افتح جلسة جرد أولًا.",
+  "StockCount.Msg.NotInSession": "المنتج غير مدرج في جلسة الجرد الحالية — المنتجات بلا رصيد دفتري لا تُدرج في الجرد.",
 
   "Fiscal.Title": "إغلاق السنة المالية",
   "Fiscal.Button.Next": "التالي",

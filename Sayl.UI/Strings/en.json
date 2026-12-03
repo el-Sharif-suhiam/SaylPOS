@@ -1200,6 +1200,9 @@
   "StockCount.Msg.PdfFailed": "Could not create PDF: {0}",
   "StockCount.Msg.ExcelDone": "File created:\n{0}",
   "StockCount.Msg.ExcelFailed": "Could not create Excel: {0}",
+  "StockCount.Scan.Placeholder": "Scan a product barcode…",
+  "StockCount.Msg.NoSession": "Open a count session first.",
+  "StockCount.Msg.NotInSession": "This product is not in the current count session — products with no book stock are not listed.",
 
   "Fiscal.Title": "Close Fiscal Year",
   "Fiscal.Button.Next": "Next",

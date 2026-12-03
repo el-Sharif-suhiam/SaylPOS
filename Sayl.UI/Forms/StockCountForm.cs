@@ -26,6 +26,16 @@ namespace Sayl.UI.Forms
         private int _currentPage = 1;
         private int _pageSize = 20;
 
+        // صف المسح: مربع الباركود + الكمية + زر الإضافة (M5)
+        private TextBox _txtScanBarcode = null!;
+        private NumericUpDown _numScanQty = null!;
+        private Button _btnScanAdd = null!;
+        private Panel _scanBar = null!;
+
+        // M5: حارس إعادة الدخول لالتزام المسح — true بين بدء الالتزام وانتهائه
+        // كي لا يكرر Enter من الماسح الإضافة أثناء حلّ طائر (نمط PurchaseForm)
+        private bool _scanBusy;
+
         // سطور أُعيد عدّها أثناء هذه الجلسة (لعرض علامة «أُعيد العد» في الشبكة)
         private readonly HashSet<int> _recountedIds = new();
 
@@ -36,7 +46,8 @@ namespace Sayl.UI.Forms
         {
             Text = AppLang.T("StockCount.Title");
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(980, 680);
+            // M5: 732 بدل 680 — صف المسح الجديد 52 بكسل، والجدول يحتفظ بمقاسه
+            ClientSize = new Size(980, 732);
             MinimumSize = new Size(760, 520);
             BackColor = AppTheme.Bg;
             RightToLeft = RightToLeft.Yes;
@@ -59,6 +70,7 @@ namespace Sayl.UI.Forms
             };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));    // أزرار القيادة
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));     // صف المسح (M5)
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));      // الجدول
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));     // الترقيم
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));     // الملخص + الترحيل
@@ -104,6 +116,64 @@ namespace Sayl.UI.Forms
             topBar.Controls.Add(_btnPrint);
             topBar.Controls.Add(_btnStart);
             topBar.Controls.Add(hint);
+
+            // ── صف المسح (M5) ──
+            // الإدخال بالماسح يجمع — لا يستبدل: كل مسح يحوّل كمية وحدة الرمز إلى
+            // وحدة الأساس ويجمعها على المعدود الحالي للسطر. الإدخال اليدوي في
+            // الشبكة يبقى مسار الاستبدال الكامل كما هو.
+            _scanBar = new Panel { Dock = DockStyle.Fill, BackColor = AppTheme.CardBg, Padding = new Padding(2) };
+
+            _btnScanAdd = AppTheme.MakeButton(AppLang.T("Common.Button.Add"), AppTheme.Primary, hoverColor: AppTheme.PrimaryDark, height: 44);
+            _btnScanAdd.Dock = DockStyle.Right;
+            _btnScanAdd.Width = 110;
+            _btnScanAdd.Click += async (_, _) => await ScanCountedAsync();
+
+            // NumericUpDown للكمية: 3 منازل عشرية (كغم/لتر) — Minimum=0.001 يمنع
+            // الصفر والسالب بلا تحقق يدوي (المسح جمعي فقط ولا يصفّر المعدود أبدًا).
+            _numScanQty = new NumericUpDown
+            {
+                Minimum = 0.001m,
+                Maximum = 999999m,
+                Value = 1m,
+                DecimalPlaces = 3,
+                Increment = 1m,
+                Dock = DockStyle.Right,
+                // 130 وليس 110: أوسع قيمة (999999.000) بعشرة خانات بخط 12F عريض
+                // لا تتسع في 110 فتُقص — والفائض يُقتطع من مربع الباركود الفارغ
+                Width = 130,
+                Font = new Font("Segoe UI", 12F, FontStyle.Bold) // نفس خط عمود «المعدود»
+            };
+
+            var lblScanQty = new Label
+            {
+                Text = AppLang.T("Common.Label.Qty"),
+                Dock = DockStyle.Right,
+                Width = 60,
+                TextAlign = ContentAlignment.MiddleRight,
+                ForeColor = AppTheme.TextMuted,
+                Padding = new Padding(0, 0, 6, 0)
+            };
+
+            // مربع الباركود يملأ ما تبقى — تلميح قصير داخل Placeholder
+            // (الشريط العلوي يحتفظ بتلميحه الخاص — لا تكرار)
+            _txtScanBarcode = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                PlaceholderText = AppLang.T("StockCount.Scan.Placeholder"),
+                Font = new Font("Segoe UI", 12F)
+            };
+            _txtScanBarcode.KeyDown += async (_, args) =>
+            {
+                // Enter من الماسح = التزام فوري — لا صف جديد ولا صوت جهاز
+                if (args.KeyCode != Keys.Enter) return;
+                args.SuppressKeyPress = true;
+                await ScanCountedAsync();
+            };
+
+            _scanBar.Controls.Add(_txtScanBarcode);
+            _scanBar.Controls.Add(lblScanQty);
+            _scanBar.Controls.Add(_numScanQty);
+            _scanBar.Controls.Add(_btnScanAdd);
 
             // ── الجدول ──
             _grid = new DataGridView { Dock = DockStyle.Fill };
@@ -182,9 +252,10 @@ namespace Sayl.UI.Forms
             bottomBar.Controls.Add(btnClose);
 
             root.Controls.Add(topBar, 0, 0);
-            root.Controls.Add(_grid, 0, 1);
-            root.Controls.Add(_pager, 0, 2);
-            root.Controls.Add(bottomBar, 0, 3);
+            root.Controls.Add(_scanBar, 0, 1);
+            root.Controls.Add(_grid, 0, 2);
+            root.Controls.Add(_pager, 0, 3);
+            root.Controls.Add(bottomBar, 0, 4);
 
             Controls.Add(root);
         }
@@ -253,6 +324,10 @@ namespace Sayl.UI.Forms
             _btnPost.Enabled = _sessionOpen;
             _btnPrint.Enabled = _lines.Count > 0;
             _btnExcel.Enabled = _lines.Count > 0;
+            // عناصر المسح تتبع الجلسة: مفعّلة فقط أثناء جلسة جرد مفتوحة (M5)
+            _txtScanBarcode.Enabled = _sessionOpen;
+            _numScanQty.Enabled = _sessionOpen;
+            _btnScanAdd.Enabled = _sessionOpen;
         }
 
         private void UpdateSummary()
@@ -323,6 +398,115 @@ namespace Sayl.UI.Forms
             catch
             {
                 UiHelpers.ShowError(this, AppLang.T("StockCount.Msg.SaveCountFailed"));
+            }
+        }
+
+        // ───────────────── إدخال المعدود بالماسح (M5) ─────────────────
+        /// <summary>مسح باركود أثناء جلسة الجرد: يجمع — لا يستبدل. المسار
+        /// الوحيد الموثوق ResolveBarcodeAsync يحدد المنتج ووحدة الرمز، ثم
+        /// تُحوَّل كمية وحدة الرمز إلى وحدة الأساس مرة واحدة عند المسح وتُجمع
+        /// على المعدود الحالي للسطر، ويُمرَّر الإجمالي الجديد إلى
+        /// SetCountedAsync (بديلة — لذا الجمع حُسب هنا في النموذج).
+        /// العدّ اليدوي في الشبكة يبقى مسار الاستبدال الكامل كما هو.
+        /// لا لافتة لكل مسح ناجح — قفز الصف وعلامة ✓ هي الإشعار؛
+        /// الأخطاء فقط تُعرض.</summary>
+        private async Task ScanCountedAsync()
+        {
+            // حارس إعادة الدخول — Enter ثانٍ من الماسح أثناء حلّ طائر لا يكرر الجمع
+            if (_scanBusy) return;
+            _scanBusy = true;
+            try
+            {
+                if (!_sessionOpen)
+                {
+                    UiHelpers.ShowError(this, AppLang.T("StockCount.Msg.NoSession"));
+                    return;
+                }
+
+                // نص فارغ = لا شيء للالتزام — صمت كي لا يزعج الماسح الخامل
+                string barcode = _txtScanBarcode.Text.Trim();
+                if (barcode.Length == 0) return;
+
+                try
+                {
+                    using var scope = Program.Services.CreateScope();
+                    var productService = scope.ServiceProvider.GetRequiredService<clsProductService>();
+                    var result = await productService.ResolveBarcodeAsync(barcode);
+                    if (!result.IsSuccess || result.Data == null)
+                    {
+                        // رسائل الخدمة عربية ومميزة أصلًا (مطلوب/غير موجود/معطَّل…) — يبقى النص لإعادة المحاولة
+                        UiHelpers.ShowError(this, result.Message);
+                        return;
+                    }
+                    var r = result.Data;
+
+                    var line = _lines.FirstOrDefault(l => l.ProductId == r.ProductId);
+                    if (line == null)
+                    {
+                        UiHelpers.ShowError(this, AppLang.T("StockCount.Msg.NotInSession"));
+                        return;
+                    }
+
+                    // التحويل مرة واحدة عند المسح: عدّ 2 وحدة أساس يدويًا + مسح 3 علب
+                    // (معامل 6) + مسح 1 كرتون (معامل 24) = 2 + 3×6 + 1×24 = 44 وحدة أساس —
+                    // التحويل مرة واحدة عند المسح، والقاعدة تخزن الإجمالي بوحدة الأساس فقط.
+                    decimal qty = _numScanQty.Value;
+                    decimal newTotal = (line.CountedQuantity ?? 0m) + qty * r.UnitFactorToBase;
+
+                    // فهرس السطر قبل إعادة التحميل — LoadSessionAsync يعيد _currentPage = 1
+                    int lineIndex = _lines.FindIndex(l => l.CountId == line.CountId);
+
+                    using (var countScope = Program.Services.CreateScope())
+                    {
+                        var countService = countScope.ServiceProvider.GetRequiredService<clsStockCountService>();
+                        var save = await countService.SetCountedAsync(line.CountId, newTotal, SessionState.CurrentUser?.UserId ?? 0);
+                        if (!save.IsSuccess)
+                        {
+                            UiHelpers.ShowError(this, save.Message);
+                            await LoadSessionAsync();
+                            return;
+                        }
+                    }
+
+                    // تتبع «أُعيد العد» كمسار الإدخال اليدوي — المسح يجمع فقط
+                    // فلا يصفّر أبدًا: نضيف العلامة حين كان للسطر معدود سابق
+                    if (line.CountedQuantity.HasValue)
+                        _recountedIds.Add(line.CountId);
+
+                    await LoadSessionAsync();
+
+                    // قفز إلى صفحة السطر بعد إعادة التحميل (أعادت _currentPage = 1)
+                    // ثم تحديد صف الشبكة الذي يحمل السطر — لا لافتة لكل مسح ناجح؛
+                    // قفز الصف وعلامة ✓ في عمود الحالة هما تغذية العائد السريع.
+                    _currentPage = Math.Max(1, lineIndex / _pageSize + 1);
+                    RefreshGrid();
+                    for (int i = 0; i < _grid.Rows.Count; i++)
+                    {
+                        if (((StockCountVM?)_grid.Rows[i].Tag)?.CountId == line.CountId)
+                        {
+                            _grid.ClearSelection();
+                            _grid.Rows[i].Selected = true;
+                            _grid.CurrentCell = _grid.Rows[i].Cells["colProduct"];
+                            _grid.FirstDisplayedScrollingRowIndex = i;
+                            break;
+                        }
+                    }
+
+                    // راحة الماسح: تفريغ المربع وإعادة الكمية إلى 1 — أغلب
+                    // المسحات وحدة واحدة، وهذه تحمي من خطأ «كمية منسية» تُضرب
+                    // في المسح التالي، والتركيز يعود للمربع للسحبة التالية.
+                    _txtScanBarcode.Clear();
+                    _numScanQty.Value = 1m;
+                    _txtScanBarcode.Focus();
+                }
+                catch
+                {
+                    UiHelpers.ShowError(this, AppLang.T("StockCount.Msg.SaveCountFailed"));
+                }
+            }
+            finally
+            {
+                _scanBusy = false;
             }
         }
 
