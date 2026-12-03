@@ -202,13 +202,15 @@ namespace Sayl.UI.Forms
                 if (args.KeyCode == Keys.Enter)
                 {
                     args.SuppressKeyPress = true;
-                    await LoadProductsAsync(_txtProductSearch.Text.Trim());
+                    await ProductSearchCommitAsync();
                 }
             };
             var btnProductSearch = AppTheme.MakeButton(AppLang.T("Purchase.Button.Search"), AppTheme.PrimaryLight,
                 foreColor: AppTheme.PrimaryDark, hoverColor: Color.FromArgb(200, 216, 233), height: 32);
             btnProductSearch.Width = 80;
-            btnProductSearch.Click += async (_, _) => await LoadProductsAsync(_txtProductSearch.Text.Trim());
+            // M3-review: الزر يمر بمسار الالتزام نفسه (حلّ المسح أولًا) —
+            // لا مساران لرمز واحد في النموذج
+            btnProductSearch.Click += async (_, _) => await ProductSearchCommitAsync();
 
             // زر الإضافة معطّل حتى يُختار منتج (SelectedIndexChanged يشغّله)
             _btnAddProduct = AppTheme.MakeButton(AppLang.T("Purchase.Button.AddItem"), AppTheme.Accent,
@@ -553,6 +555,178 @@ namespace Sayl.UI.Forms
             {
                 UiHelpers.ShowError(this, AppLang.T("Purchase.Msg.ProductsLoadFailed"));
             }
+        }
+
+        // ───────────────── أدوات الماسح الضوئي (نسخة خاصة بهذا النموذج) ─────────────────
+        // M3: نسخ مطابقة لدلالات نسختي PosForm الخاصة (تبقى هناك خاصة بذاتها) —
+        // لا صف مساعد مشترك جديد؛ كل نموذج يملك نسخته الصغيرة على نمط البيت.
+        /// <summary>يزيل ترويسات معرّفات الرمز (AIM) وأسطر الإرجاع الزائدة.</summary>
+        private static string CleanScannerInput(string raw)
+        {
+            string text = (raw ?? "").Trim().TrimEnd('\r', '\n').Trim();
+
+            // ترويسة معرّف الرمز: ']' + حرف معرّف + محرف فك الترميز
+            while (text.Length > 3 && text[0] == ']' && char.IsLetter(text[1]) && char.IsLetterOrDigit(text[2]))
+                text = text[3..].Trim();
+
+            return text;
+        }
+
+        /// <summary>هل النمط يشبه إدخال ماسح ضوئي (وليس بحث اسم يدوي)؟
+        /// أرقام فقط أو SKU حرفي-رقمي متصل — النص العربي المفصول بمسافات
+        /// لا يدخل النمط أبدًا فلا تُبتلع كتابة الموظف.</summary>
+        private static bool LooksLikeScannerToken(string text) =>
+            text.Length >= 4 && text.Length <= 30 && !text.Contains(' ')
+            && text.All(c => char.IsAsciiDigit(c) || char.IsAsciiLetter(c) || c == '-' || c == '.');
+
+        // M3-review: حارس إعادة الدخول لالتزام البحث/المسح — true بين بدء
+        // الالتزام وانتهائه كي لا يكرر Enter ثانٍ الإضافة أثناء حلّ طائر
+        private bool _scanCommitting;
+
+        /// <summary>Enter في مربع بحث المنتج (M3): رمز يشبه المسح يُحلّ أولًا
+        /// عبر المسار الوحيد ResolveBarcodeAsync — الصالح يضيف سطر شراء
+        /// بوحدة الرمز ويُصفّي المربع، وغير الصالح (مجهول/معطَّل/منتج غير
+        /// مخزّن) يسقط للبحث اليدوي القديم كما هو — لا لافتة هنا؛ هذا
+        /// النموذج بلا تنبيهات مسح وسقوطه للبحث هو سلوكه المعمول به.</summary>
+        private async Task ProductSearchCommitAsync()
+        {
+            // M3-review: حارس إعادة الدخول — Enter ثانٍ أثناء حلّ طائر
+            // لا يكرر الإضافة (لا أقفال ولا إشارات — نمط البيت الأدنى)
+            if (_scanCommitting) return;
+            _scanCommitting = true;
+            try
+            {
+                string term = CleanScannerInput(_txtProductSearch.Text);
+
+                if (LooksLikeScannerToken(term))
+                {
+                    try
+                    {
+                        using var scope = Program.Services.CreateScope();
+                        var productService = scope.ServiceProvider.GetRequiredService<clsProductService>();
+                        var resolution = await productService.ResolveBarcodeAsync(term);
+
+                        // شراء = مخزون حصرًا (القائمة نفسها type:"stock") — مسح
+                        // منتج غير مخزّن (خدمة/مصنّع) لا يفتح سطر شراء، يسقط
+                        // للبحث القديم فتظهر «لا مطابقات» كما في اليوم الأول.
+                        if (resolution.IsSuccess && resolution.Data != null
+                            && resolution.Data.ProductType == "stock")
+                        {
+                            // M3-review: الإضافة أولًا ثم التصفية — لو فشل
+                            // شيء فلم يُضف سطرًا ولا يُطفأ نص الماسح
+                            await AddScannedLine(resolution.Data);
+                            _txtProductSearch.Clear();
+                            return;
+                        }
+                    }
+                    catch
+                    {
+                        // فشل لحظي في الحل: نسقط للبحث اليدوي — لا نوقف الشراء
+                    }
+                }
+
+                await LoadProductsAsync(term);
+            }
+            finally
+            {
+                _scanCommitting = false;
+            }
+        }
+
+        /// <summary>M3: سطر شراء من مسح باركود — كمية <c>_nudQty</c> الحالية
+        /// بوحدة الرمز (قطعة واحدة من الحزمة الممسوحة لكل عملية إضافة):
+        /// نفس المنتج + نفس الوحدة يندمجان بالجمع، ووحدة مختلفة سطر مستقل
+        /// لا يندمج أبدًا. مسح وحدة الأساس يمر بدمج سطر الأساس (خلية وحدة
+        /// فارغة) — نفس دلالات AddSelectedItem حرفيًا.</summary>
+        private async Task AddScannedLine(DtoBarcodeResolution resolution)
+        {
+            int productId = resolution.ProductId;
+            decimal requestedQty = Math.Round(_nudQty.Value, 3, MidpointRounding.AwayFromZero);
+
+            // 1) الدمج: Tag = معرف المنتج + الوحدة المطابقة (الأساس = خلية
+            //    فارغة كما في AddSelectedItem؛ البديلة تُقارن بالاسم حرفيًا).
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                if (row.IsNewRow || row.Tag is not int id || id != productId) continue;
+                string rowUnit = row.Cells["colUnit"].Value?.ToString() ?? "";
+                bool sameUnit = resolution.UnitIsBase
+                    ? string.IsNullOrWhiteSpace(rowUnit)
+                    : string.Equals(rowUnit.Trim(), resolution.UnitName.Trim(), StringComparison.Ordinal);
+                if (!sameUnit) continue;
+
+                decimal currentQty = ParseDecimal(row.Cells["colQty"].Value);
+                row.Cells["colQty"].Value = (currentQty + requestedQty).ToString("0.###");
+                _grid.CurrentCell = row.Cells["colQty"];
+                RecalcTotals();
+                return;
+            }
+
+            // 2) سطر جديد بنفس أعمدة AddSelectedItem — التكلفة الإرثية تُجلب
+            //    من القائمة المحمّلة أولًا ثم من الخدمة (المنتج قد يكون خارج
+            //    نتائج البحث الحالي take:200)؛ وفشل الجلب تُرك خلية التكلفة
+            //    فارغة (0) والخدمة تتحقق عند الحفظ — دلالة فشل موجودة أصلًا.
+            var known = _products.FirstOrDefault(p => p.ProductId == productId);
+            if (known == null)
+            {
+                try
+                {
+                    using var scope = Program.Services.CreateScope();
+                    var products = scope.ServiceProvider.GetRequiredService<clsProductService>();
+                    known = (await products.GetProductByIdAsync(productId)).Data;
+                }
+                catch
+                {
+                    // التكلفة الإرثية ترف لا شرط — الخلية الفارغة تصلح بالتحرير
+                }
+            }
+
+            // للوحدة البديلة: قيمة colUnit تُضبط قبل LoadUnitsForRowAsync —
+            // منطق «إبقاء اختيار المستخدم» في التعبئة يحفظ القيمة المضبوطة
+            // مسبقًا ويختار الأساس فقط للخلية الفارغة، فيولد السطر على
+            // وحدة الرمز مباشرة. للأساس لا نضبط شيئًا (السلوك القديم).
+            int rowIndex = _grid.Rows.Add(
+                resolution.ProductName,
+                string.Empty,
+                resolution.UnitIsBase ? string.Empty : resolution.UnitName,
+                requestedQty.ToString("0.###"),
+                known != null ? known.CostPrice.ToString("0.##") : string.Empty,
+                string.Empty,
+                string.Empty,
+                AppLang.T("Purchase.Delete"));
+
+            _grid.Rows[rowIndex].Tag = productId;
+            _grid.Rows[rowIndex].Cells["colDelete"].Style.ForeColor = AppTheme.Danger;
+            _grid.CurrentCell = _grid.Rows[rowIndex].Cells["colBatch"];
+            await LoadUnitsForRowAsync(_grid.Rows[rowIndex], productId);
+
+            // M3-review: فشل تحميل الوحدات (لحظي أو ذاكرة ناقصة) يترك خلية
+            // الوحدة باسم بلا عناصر — RowFactor حينها يعاملها أساسًا (معامل 1)
+            // فينزلق الكرتون الممسوح أساسًا عند الحفظ. نفس نمط PosForm
+            // الاصطناعي: نبني الوحدة من نتيجة الحل ونمدّ بها القائمة المخزنة
+            // وعناصر الخلية ثم نضبط القيمة —
+            // وحدة الرمز ممتدّة اصطناعيًا من نتيجة الحل الخادمية؛ الخدمة تبقى
+            // حكم النهائي عند الحفظ (تتحقق من الاسم/المعامل/النشاط حيًّا)
+            if (!resolution.UnitIsBase
+                && _grid.Rows[rowIndex].Cells["colUnit"] is DataGridViewComboBoxCell scanUnitCell
+                && !scanUnitCell.Items.Contains(resolution.UnitName))
+            {
+                var syntheticUnit = new DtoProductUnit
+                {
+                    ProductUnitId = resolution.ProductUnitId,
+                    Name = resolution.UnitName,
+                    FactorToBase = resolution.UnitFactorToBase,
+                    IsBase = false,
+                    PricePerUnit = resolution.UnitPrice
+                };
+                if (_unitsByProduct.TryGetValue(productId, out var cachedUnits))
+                    cachedUnits.Add(syntheticUnit);
+                else
+                    _unitsByProduct[productId] = new List<DtoProductUnit> { syntheticUnit };
+                scanUnitCell.Items.Add(syntheticUnit.Name);
+                scanUnitCell.Value = syntheticUnit.Name;
+            }
+
+            RecalcTotals();
         }
 
         private async Task LoadDefaultTaxAsync()

@@ -66,7 +66,7 @@ namespace Sayl.UI.Forms
 
             var btnSearch = AppTheme.MakeButton(AppLang.T("Common.Button.Search"), AppTheme.Primary, hoverColor: AppTheme.PrimaryDark);
             btnSearch.Bounds = new Rectangle(420, 58, 110, 40);
-            btnSearch.Click += async (_, _) => await LoadProductsAsync(_txtSearch.Text?.Trim() ?? "");
+            btnSearch.Click += async (_, _) => await ProductSearchCommitAsync();
 
             var lblProducts = new Label
             {
@@ -87,7 +87,13 @@ namespace Sayl.UI.Forms
                 IntegralHeight = false
             };
             _lstProducts.DoubleClick += (_, _) => { if (_lstProducts.SelectedIndex >= 0) _txtQty.Focus(); };
-            _lstProducts.SelectedIndexChanged += async (_, _) => await LoadUnitsForSelectedAsync();
+            // M3: التحديد البرمجي من مسح الباركود يُدار بمساره الخاص (كبت
+            // إعادة التحميل هنا) كي لا تسابق حدث الوحدات اختيار وحدة الرمز
+            _lstProducts.SelectedIndexChanged += async (_, _) =>
+            {
+                if (_suppressUnitReload) return;
+                await LoadUnitsForSelectedAsync();
+            };
 
             // ── صف مزدوج: الدفعة يمينًا والكمية يسارًا ──
             // نفس أسلوب EmployeeEditForm: تسميتان فوق مربعين في صف واحد —
@@ -175,6 +181,156 @@ namespace Sayl.UI.Forms
             // البحث — الاستلام عبر النقر فقط منعًا لضغطة Enter عرضة.
             CancelButton = btnClose;
             AcceptButton = btnSearch;
+        }
+
+        // ───────────────── أدوات الماسح الضوئي (نسخة خاصة بهذا النموذج) ─────────────────
+        private bool _suppressUnitReload;
+
+        /// <summary>يعطل مؤقتًا معالج SelectedIndexChanged كي لا يسابق
+        /// المسح تحديد وحدة الرمز — النمط: علم على مستوى النموذج يُنظف
+        /// في نفس الدالة (لا أحداث معلقة بعد عودتها).</summary>
+        private void WithSuppressedUnitReload(Action action)
+        {
+            _suppressUnitReload = true;
+            try { action(); }
+            finally { _suppressUnitReload = false; }
+        }
+
+        // M3: نسخ مطابقة لدلالات نسختي PosForm الخاصة — كل نموذج يملك
+        // نسخته الصغيرة على نمط البيت، لا صف مساعد مشترك جديد.
+        /// <summary>يزيل ترويسات معرّفات الرمز (AIM) وأسطر الإرجاع الزائدة.</summary>
+        private static string CleanScannerInput(string raw)
+        {
+            string text = (raw ?? "").Trim().TrimEnd('\r', '\n').Trim();
+
+            // ترويسة معرّف الرمز: ']' + حرف معرّف + محرف فك الترميز
+            while (text.Length > 3 && text[0] == ']' && char.IsLetter(text[1]) && char.IsLetterOrDigit(text[2]))
+                text = text[3..].Trim();
+
+            return text;
+        }
+
+        /// <summary>هل النمط يشبه إدخال ماسح ضوئي (وليس بحث اسم يدوي)؟
+        /// النص العربي المفصول بمسافات لا يدخل النمط أبدًا فلا تُبتلع
+        /// كتابة الموظف.</summary>
+        private static bool LooksLikeScannerToken(string text) =>
+            text.Length >= 4 && text.Length <= 30 && !text.Contains(' ')
+            && text.All(c => char.IsAsciiDigit(c) || char.IsAsciiLetter(c) || c == '-' || c == '.');
+
+        /// <summary>M3: الالتزام من مربع البحث (Enter عبر زر البحث
+        /// AcceptButton أو نقره) — رمز يشبه المسح يُحلّ أولًا عبر المسار
+        /// الوحيد ResolveBarcodeAsync؛ الصالح يحدد المنتج ووحدة الرمز ويقف
+        /// على الكمية، وغير الصالح (مجهول/معطَّل/منتج غير مخزّن) يسقط
+        /// للبحث القديم كما هو — لا لافتة هنا؛ السقوط للبحث هو السلوك
+        /// المعمول به في هذا النموذج.</summary>
+        private async Task ProductSearchCommitAsync()
+        {
+            string term = CleanScannerInput(_txtSearch.Text);
+
+            if (LooksLikeScannerToken(term))
+            {
+                try
+                {
+                    using var scope = Program.Services.CreateScope();
+                    var productService = scope.ServiceProvider.GetRequiredService<clsProductService>();
+                    var resolution = await productService.ResolveBarcodeAsync(term);
+
+                    // الاستلام = مخزون حصرًا (القائمة نفسها type:"stock") —
+                    // مسح منتج غير مخزّن لا يفتح استلامًا، يسقط للبحث القديم.
+                    if (resolution.IsSuccess && resolution.Data != null
+                        && resolution.Data.ProductType == "stock")
+                    {
+                        await SelectScannedProductAsync(resolution.Data);
+                        return;
+                    }
+                }
+                catch
+                {
+                    // فشل لحظي في الحل: نسقط للبحث اليدوي — لا نوقف الاستلام
+                }
+            }
+
+            await LoadProductsAsync(term);
+        }
+
+        /// <summary>M3: تحديد منتج الممسوح في القائمة (وإدراجه إن كان خارج
+        /// نتائج البحث الحالي take:200) ثم تحميل وحداته واختيار وحدة الرمز
+        /// (الأساس تُختار كما هي أولًا) وأخيرًا القفز لمربع الكمية — لا لمس
+        /// للدفعة/الانتهاء/الحفظ.</summary>
+        private async Task SelectScannedProductAsync(Common.DTOs.DtoBarcodeResolution resolution)
+        {
+            int idx = _products.FindIndex(p => p.ProductId == resolution.ProductId);
+            if (idx < 0)
+            {
+                // المنتج خارج القائمة المحمّلة: نجيبه بالمعرف وندرجه أعلى
+                // القائمة بنفس نص سطر LoadProductsAsync — القائمة المرئية
+                // تظل مصدر الحقيقة للسطر المحدد في ReceiveAsync
+                try
+                {
+                    using var scope = Program.Services.CreateScope();
+                    var products = scope.ServiceProvider.GetRequiredService<clsProductService>();
+                    var fetched = (await products.GetProductByIdAsync(resolution.ProductId)).Data;
+                    if (fetched == null) { await LoadProductsAsync(resolution.ProductName); return; }
+
+                    // M3-review: الإدراج أعلى القائمة يزيح التحديد الحالي
+                    // فيطلق حدث الوحدات غير المكتوم ويسابق تحميلنا الصريح —
+                    // يُكتم أثناء الإزاحة كتحديد المسح نفسه
+                    WithSuppressedUnitReload(() =>
+                    {
+                        _products.Insert(0, fetched);
+                        _lstProducts.Items.Insert(0, $"{fetched.Name}  [{fetched.Barcode ?? AppLang.T("ReceiveStock.NoBarcode")}]");
+                    });
+                    idx = 0;
+                }
+                catch
+                {
+                    // فشل الجيب: نسقط لإعادة البحث بالاسم — السلوك القديم
+                    await LoadProductsAsync(resolution.ProductName);
+                    return;
+                }
+            }
+
+            // تحديد برمجي بكبت حدث الوحدات، ثم تحميل الوحدات بأنفسنا
+            // واختيار وحدة الرمز بالاسم — ترتيب حتمي بلا سباق
+            WithSuppressedUnitReload(() => _lstProducts.SelectedIndex = idx);
+            await LoadUnitsForSelectedAsync();
+
+            if (resolution.UnitIsBase)
+            {
+                // الأساس: LoadUnitsForSelectedAsync اختار الأساس أولًا أصلًا
+            }
+            else
+            {
+                int unitIdx = _cmbUnit.Items.IndexOf(resolution.UnitName);
+                if (unitIdx < 0)
+                {
+                    // M3-review: فشل تحميل الوحدات لحظيًا يترك وحدة الرمز غائبة
+                    // عن القائمة فتبقى وحدة الأساس مختارة صامتة — نفس نمط PosForm
+                    // الاصطناعي: نبني الوحدة من نتيجة الحل ونمدّ بها القائمة
+                    // ثم نختارها —
+                    // وحدة الرمز ممتدّة اصطناعيًا من نتيجة الحل الخادمية؛ الخدمة تبقى
+                    // حكم النهائي عند الحفظ (تتحقق من الاسم/المعامل/النشاط حيًّا)
+                    var syntheticUnit = new Common.DTOs.DtoProductUnit
+                    {
+                        ProductUnitId = resolution.ProductUnitId,
+                        Name = resolution.UnitName,
+                        FactorToBase = resolution.UnitFactorToBase,
+                        IsBase = false,
+                        PricePerUnit = resolution.UnitPrice
+                    };
+                    _units.Add(syntheticUnit);
+                    _cmbUnit.Items.Add(syntheticUnit.Name);
+                    unitIdx = _cmbUnit.Items.IndexOf(syntheticUnit.Name);
+                }
+                if (unitIdx >= 0)
+                    _cmbUnit.SelectedIndex = unitIdx;
+            }
+
+            _txtQty.Focus();
+
+            // M3-review: مسح نص البحث بعد التثبيت — لا يُعاد حلّ رمز قديم
+            // بضغطة Enter لاحقة أثناء إدخال الدفعة/الكمية
+            _txtSearch.Clear();
         }
 
         private async Task LoadProductsAsync(string search)

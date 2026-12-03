@@ -632,11 +632,24 @@ namespace Sayl.UI.Forms
                 // وتنبيه واضح عند عدم معرفة الرمز — لا صمت (كاشير القارئ 2D يعتمد عليه)
                 if (LooksLikeScannerToken(term))
                 {
-                    var byBarcode = await productService.GetProductByBarcodeAsync(term);
+                    var byBarcode = await productService.ResolveBarcodeAsync(term);
                     if (seq != _searchSeq) return;
                     if (byBarcode.IsSuccess && byBarcode.Data != null)
                     {
-                        await AddToCartAsync(byBarcode.Data);
+                        // M3-review: مسارا المسح (Enter المباشر والسباق المؤجَّل)
+                        // يتعاملان مع الرمز نفسه بالطريقة نفسها — يمرر الحل للسلة
+                        // فتُضاف قطعة من وحدة الرمز لا وحدة الأساس (مطابق لفرع
+                        // SearchCommitAsync حرفيًا)
+                        await AddToCartAsync(new DtoProduct
+                        {
+                            ProductId = byBarcode.Data.ProductId,
+                            Name = byBarcode.Data.ProductName,
+                            Barcode = byBarcode.Data.Barcode,
+                            Unit = byBarcode.Data.Unit,
+                            Type = byBarcode.Data.ProductType,
+                            BasePrice = byBarcode.Data.BasePrice,
+                            IsActive = byBarcode.Data.ProductIsActive
+                        }, byBarcode.Data);
                         FinishSearchInput();
                         return;
                     }
@@ -721,10 +734,22 @@ namespace Sayl.UI.Forms
                 using var scope = Program.Services.CreateScope();
                 var productService = scope.ServiceProvider.GetRequiredService<clsProductService>();
 
-                var byBarcode = await productService.GetProductByBarcodeAsync(term);
+                var byBarcode = await productService.ResolveBarcodeAsync(term);
                 if (byBarcode.IsSuccess && byBarcode.Data != null)
                 {
-                    await AddToCartAsync(byBarcode.Data);
+                    // M3: مسار الحلّ الوحيد — نمرر الحل نفسه للسلة ليعرف
+                    // وحدة الباركود (كرتون/علبة) فتُضاف قطعة واحدة من
+                    // الوحدة الممسوحة لا وحدة الأساس (انظر AddToCartAsync).
+                    await AddToCartAsync(new DtoProduct
+                    {
+                        ProductId = byBarcode.Data.ProductId,
+                        Name = byBarcode.Data.ProductName,
+                        Barcode = byBarcode.Data.Barcode,
+                        Unit = byBarcode.Data.Unit,
+                        Type = byBarcode.Data.ProductType,
+                        BasePrice = byBarcode.Data.BasePrice,
+                        IsActive = byBarcode.Data.ProductIsActive
+                    }, byBarcode.Data);
                     FinishSearchInput();
                     return;
                 }
@@ -1426,7 +1451,7 @@ namespace Sayl.UI.Forms
         //  2) وصل الكمية إلى السقف → تمنع الزيادة (رسالة CannotExceed).
         //  3) الحد الأدنى 1 ثابت — محرر السطر (CellEndEdit) لا يسمح
         //     بالصفر أو السالب، وزر «−» يتوقف عند 1.
-        private async Task AddToCartAsync(DtoProduct product)
+        private async Task AddToCartAsync(DtoProduct product, DtoBarcodeResolution? scannedUnit = null)
         {
             decimal stock = -1m; // غير مخزّن = بلا سقف (خدمات/مصنّع)
             if (product.Type == "stock")
@@ -1480,6 +1505,72 @@ namespace Sayl.UI.Forms
             if (stock == 0m)
             {
                 ShowStockWarn(AppLang.T("Pos.Warn.NoStock", product.Name));
+                return;
+            }
+
+            // ══ M3: مسح باركود وحدة بديلة — قطعة واحدة من الحزمة الممسوحة ══
+            // المسح يعني «وحدة واحدة مما يحمله الرمز»: باركود كرتون = 1 كرتون
+            // (لا 12 حبة) — القاعدة الصلبة للمرحلة 8. نفس المنتج + نفس الوحدة
+            // يندمجان (الكمية += 1 على السطر)، ووحدة مختلفة سطر مستقل لا
+            // يندمج أبدًا. مسح وحدة الأساس والبحث اليدوي يسلكان المسار
+            // القديم أدناه حرفيًا دون أي تغيير.
+            if (scannedUnit != null && !scannedUnit.UnitIsBase)
+            {
+                // وحدة السطر تُؤخذ من قائمة الوحدات المحمّلة (المعرّف أولًا
+                // ثم الاسم احتياطًا)؛ وإن غابت عنها (فشل تحميل لحظي) نبنيها
+                // اصطناعيًا من نتيجة الحل — حلّ الخدمة هو مرجع الثقة (صف
+                // ProductUnit حقيقي بمُعرّفه ومعامله)، وقائمة عمود «الوحدة»
+                // مجرد تزيين عرض؛ بدون هذا السطر الاصطناعي لا يرسم الـcombo
+                // الوحدة الممسوحة فيبدو الاختيار فارغًا مع أن السطر صحيح.
+                var scannedDef = units.FirstOrDefault(u => u.ProductUnitId == scannedUnit.ProductUnitId)
+                              ?? units.FirstOrDefault(u => u.Name == scannedUnit.UnitName);
+                if (scannedDef == null)
+                {
+                    scannedDef = new DtoProductUnit
+                    {
+                        ProductUnitId = scannedUnit.ProductUnitId,
+                        Name = scannedUnit.UnitName,
+                        FactorToBase = scannedUnit.UnitFactorToBase,
+                        IsBase = false,
+                        PricePerUnit = scannedUnit.UnitPrice
+                    };
+                    units.Add(scannedDef);
+                }
+
+                // الدمج بمفتاح (المنتج، الوحدة البديلة بالاسم) — يستثني سطور
+                // الأساس (IsBase) فلا يمتزج مسح الكرتون بسطور الحبة القديمة.
+                var altMatch = _cart.FirstOrDefault(i =>
+                    i.ProductId == product.ProductId &&
+                    !i.IsBase &&
+                    i.UnitName == scannedDef.Name);
+
+                if (altMatch != null)
+                {
+                    // سقف المخزون بالأساس: ما على السطر بالأساس + معامل
+                    // الوحدة الممسوحة — نفس شكل سقف مسار الأساس أدناه
+                    if (stock > 0 && altMatch.BaseQuantity + scannedDef.FactorToBase > stock)
+                    {
+                        ShowStockWarn(AppLang.T("Pos.Warn.CannotExceed", product.Name, stock.ToString("0.###")));
+                        return;
+                    }
+                    altMatch.Quantity += 1m;
+                }
+                else
+                    _cart.Add(new CartItem
+                    {
+                        ProductId = product.ProductId,
+                        ProductName = product.Name,
+                        // القاعدة الثابتة للسعر: سعر الأساس لكل وحدة أساس —
+                        // العرض = Price × المعامل، والإجمالي من رياضيات الأساس
+                        Price = product.BasePrice,
+                        Quantity = 1,
+                        IsBase = false,
+                        UnitName = scannedDef.Name,
+                        UnitFactor = scannedDef.FactorToBase,
+                        Units = units
+                    });
+
+                RefreshCart();
                 return;
             }
 
