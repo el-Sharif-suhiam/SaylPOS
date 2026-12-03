@@ -72,6 +72,35 @@ namespace Sayl.UI.UserControls
             AddToolbarButton(AppLang.T("Common.Button.Edit"), AppTheme.SidebarBg, AppTheme.SidebarHover, (_, _) => EditSelected(), 110);
             AddToolbarGap();
             AddToolbarButton(AppLang.T("Common.Button.ToggleActive"), AppTheme.Warning, Color.FromArgb(180, 83, 9), async (_, _) => await ToggleActiveAsync(), 140);
+
+            // M2: إدارة باركودات المنتج المحدد — نفس صلاحية الشاشة (Products)،
+            // والنمط كمستخدميه في الأقسام الأخرى (CustomersControl.Activate):
+            // بوابية الصلاحية حول الزر لا حوله الشاشة كلها.
+            if (SessionState.Can(Common.Utils.AppPermissions.Products))
+            {
+                AddToolbarGap();
+                AddToolbarButton(AppLang.T("Products.Barcodes.Title"), AppTheme.SidebarBg, AppTheme.SidebarHover, (_, _) => OpenBarcodes(), 110);
+            }
+        }
+
+        /// <summary>M2: فتح نافذة إدارة الباركودات للمنتج المحدد — تتطلب صفًا
+        /// محددًا (كل صفوف الجدول منتجات قائمة فلا فحص إضافي). المرآة
+        /// Products.Barcode (عمود الباركود هنا) قد تتغير داخل النافذة
+        /// (إضافة/استبدال/تعطيل آخر صف) — إعادة تحميل القسم بعد الإغلاق
+        /// تبقيها صادقة، بنفس نمط EditProduct بعد نجاح الحفظ.</summary>
+        private void OpenBarcodes()
+        {
+            int idx = Grid.CurrentRow?.Index ?? -1;
+            if (idx < 0 || idx >= _products.Count)
+            {
+                UiHelpers.ShowError(this, AppLang.T("Products.Msg.PickProduct"));
+                return;
+            }
+
+            var product = _products[idx];
+            using var form = new BarcodesForm(product.ProductId, product.Name, product.Type);
+            form.ShowDialog(FindForm());
+            _ = LoadDataAsync();
         }
 
         private void EditSelected()
