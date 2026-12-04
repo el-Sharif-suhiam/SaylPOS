@@ -508,6 +508,170 @@ INSERT INTO dbo.Products (Name, Type, IsActive) VALUES (N'up23-ws', N'stock', 1)
         }
     }
 
+    // ═══ i) Preflight الاصطدام: قيمتان إرثيتان تتطابقان بعد التطبيع = إجهاض صاخب ═══
+
+    /// <summary>العيب المُصلَّح: ' 123456' و'123456' يتطابقان بعد LTRIM(RTRIM)
+    /// — وكانت الدفعة الثانية تنتهك UQ_ProductBarcodes_Barcode_Active بعد قيام
+    /// الجدول والفهارس (حالة مقطوعة). الآن: preflight يرمي قبل أي DDL برسالة
+    /// تسمّي القيم والمعرفات، والمعاملة تضمن لا جدول ولا صفوف جزئية، وصفوف
+    /// Products بلا مساس (لا فقد بيانات ولا إصلاح صامت).</summary>
+    [Fact]
+    public async Task PreflightCollision_ScriptFailsLoudly_NamesValues_AndRollsBack()
+    {
+        SafeDropScratchDatabase();
+        try
+        {
+            TestSeed seed = BuildLegacyDatabase();
+            // منتج ثانٍ بصف أساس كامل — ثم قيمتان إرثيتان تتطابقان بعد القصّ
+            int product2;
+            using (var db = CreateContext())
+            {
+                await db.Database.ExecuteSqlRawAsync(@"
+INSERT INTO dbo.Products (Name, Type, IsActive) VALUES (N'up23-c2', N'stock', 1)");
+                product2 = await db.Products.OrderBy(p => p.ProductId).Select(p => p.ProductId).LastAsync();
+                await new clsProductService(db).EnsureProductUnitsSchemaAsync();
+            }
+            SetLegacyBarcode(seed.ProductId, " 123456");
+            SetLegacyBarcode(product2, "123456");
+            int productsBefore = await ReadCountAsync("SELECT COUNT(*) FROM dbo.Products");
+
+            // الانتقال الحقيقي pre-23 → 23: إسقاط الجدول أولًا كي يُثبت أن
+            // preflight يسبق أي DDL (لا جدول يُترك خلف الإجهاض)
+            using (var cn = new SqlConnection(ScratchConnectionString))
+            {
+                cn.Open();
+                using var cmd = cn.CreateCommand();
+                cmd.CommandText = "IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL DROP TABLE dbo.ProductBarcodes;";
+                cmd.ExecuteNonQuery();
+            }
+
+            var ex = Assert.Throws<SqlException>(() =>
+                ExecuteBatches(LoadScript("Upgrade_23_ProductBarcodes.sql")));
+
+            // الرسالة صاخبة وقابلة للتصرف: القيمتان والمعرفان في النص
+            Assert.Contains("123456", ex.Message);
+            Assert.Contains("ProductId=" + seed.ProductId, ex.Message);
+            Assert.Contains("ProductId=" + product2, ex.Message);
+
+            // لا حالة مقطوعة: لا جدول ولا صفوف جزئية، وProducts بلا مساس
+            Assert.Equal(0, await ReadCountAsync(
+                "SELECT COUNT(*) FROM sys.tables WHERE name = N'ProductBarcodes'"));
+            Assert.Equal(productsBefore, await ReadCountAsync("SELECT COUNT(*) FROM dbo.Products"));
+        }
+        finally
+        {
+            SafeDropScratchDatabase();
+        }
+    }
+
+    /// <summary>نفس القاعدة بعد إصلاح القيم (تمييزها): السكربت ينجح — جدول
+    /// بقيمته الصحيحة، كل منتج صفه المُقصوص نشطًا على أساسه.</summary>
+    [Fact]
+    public async Task PreflightCollision_AfterFixingValues_ScriptSucceeds()
+    {
+        SafeDropScratchDatabase();
+        try
+        {
+            TestSeed seed = BuildLegacyDatabase();
+            int product2;
+            using (var db = CreateContext())
+            {
+                await db.Database.ExecuteSqlRawAsync(@"
+INSERT INTO dbo.Products (Name, Type, IsActive) VALUES (N'up23-c3', N'stock', 1)");
+                product2 = await db.Products.OrderBy(p => p.ProductId).Select(p => p.ProductId).LastAsync();
+                await new clsProductService(db).EnsureProductUnitsSchemaAsync();
+            }
+            SetLegacyBarcode(seed.ProductId, " 123456");
+            SetLegacyBarcode(product2, "123456");
+            using (var cn = new SqlConnection(ScratchConnectionString))
+            {
+                cn.Open();
+                using var cmd = cn.CreateCommand();
+                cmd.CommandText = "IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL DROP TABLE dbo.ProductBarcodes;";
+                cmd.ExecuteNonQuery();
+            }
+            Assert.Throws<SqlException>(() => ExecuteBatches(LoadScript("Upgrade_23_ProductBarcodes.sql")));
+
+            // الإصلاح: تمييز القيمتين الإرثيتين ثم إعادة التشغيل — نجاح كامل
+            SetLegacyBarcode(product2, "123457");
+            ExecuteBatches(LoadScript("Upgrade_23_ProductBarcodes.sql"));
+
+            Assert.Equal(1, await ReadCountAsync(
+                "SELECT COUNT(*) FROM sys.tables WHERE name = N'ProductBarcodes'"));
+            Assert.Equal(1, await ReadCountAsync(
+                "SELECT COUNT(*) FROM dbo.ProductBarcodes WHERE ProductId = " + seed.ProductId +
+                " AND Barcode = N'123456' AND IsActive = 1"));
+            Assert.Equal(1, await ReadCountAsync(
+                "SELECT COUNT(*) FROM dbo.ProductBarcodes WHERE ProductId = " + product2 +
+                " AND Barcode = N'123457' AND IsActive = 1"));
+        }
+        finally
+        {
+            SafeDropScratchDatabase();
+        }
+    }
+
+    // ═══ j) مسار الإقلاع: توأم الـensure يفشل صاخبًا ويعيد المحاولة بلا ابتلاع ═══
+
+    /// <summary>EnsureProductBarcodesSchemaAsync على قاعدة اصطدام: يرمي برسالة
+    /// تسمّي القيم والمعرفات (preflight داخل المعاملة → تراجع كليًا)، والنداء
+    /// الثاني يعيد المحاولة ويرمي من جديد (لا حالة مبتلَعة ولا «مُعلَّم
+    /// مُطبَّقًا») — فشل الإقلاع فوق هذا هو ما يرفضه Program.cs الإقلاع به.</summary>
+    [Fact]
+    public async Task BootEnsure_OnCollisionData_ThrowsNamingValues_AndReattempts()
+    {
+        SafeDropScratchDatabase();
+        try
+        {
+            TestSeed seed = BuildLegacyDatabase();
+            int product2;
+            using (var db = CreateContext())
+            {
+                await db.Database.ExecuteSqlRawAsync(@"
+INSERT INTO dbo.Products (Name, Type, IsActive) VALUES (N'up23-e2', N'stock', 1)");
+                product2 = await db.Products.OrderBy(p => p.ProductId).Select(p => p.ProductId).LastAsync();
+                await new clsProductService(db).EnsureProductUnitsSchemaAsync();
+            }
+            SetLegacyBarcode(seed.ProductId, " 987654");
+            SetLegacyBarcode(product2, "987654");
+            using (var cn = new SqlConnection(ScratchConnectionString))
+            {
+                cn.Open();
+                using var cmd = cn.CreateCommand();
+                cmd.CommandText = "IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL DROP TABLE dbo.ProductBarcodes;";
+                cmd.ExecuteNonQuery();
+            }
+            int productsBefore = await ReadCountAsync("SELECT COUNT(*) FROM dbo.Products");
+
+            // النداء الأول: يرمي برسالة صاخبة تسمّي القيم والمعرفات
+            var ex1 = await Assert.ThrowsAsync<SqlException>(async () =>
+            {
+                using var db = CreateContext();
+                await new clsProductService(db).EnsureProductBarcodesSchemaAsync();
+            });
+            Assert.Contains("987654", ex1.Message);
+            Assert.Contains("ProductId=" + seed.ProductId, ex1.Message);
+            Assert.Contains("ProductId=" + product2, ex1.Message);
+
+            // لا حالة مقطوعة بعد التراجع: لا جدول، وProducts بلا مساس
+            Assert.Equal(0, await ReadCountAsync(
+                "SELECT COUNT(*) FROM sys.tables WHERE name = N'ProductBarcodes'"));
+            Assert.Equal(productsBefore, await ReadCountAsync("SELECT COUNT(*) FROM dbo.Products"));
+
+            // النداء الثاني: يعيد المحاولة فعلًا (يرمي من جديد — لا ابتلاع)
+            var ex2 = await Assert.ThrowsAsync<SqlException>(async () =>
+            {
+                using var db = CreateContext();
+                await new clsProductService(db).EnsureProductBarcodesSchemaAsync();
+            });
+            Assert.Contains("987654", ex2.Message);
+        }
+        finally
+        {
+            SafeDropScratchDatabase();
+        }
+    }
+
     // ═══ التغليف: سكربت Upgrade_23 يجب أن يُنسخ إلى حزمة المثبّت ═══
     // (نمط Installer_Includes_Upgrade11_Migration في BatchUnitCostUpgradeTests)
 

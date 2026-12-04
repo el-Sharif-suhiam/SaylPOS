@@ -98,7 +98,8 @@ FROM (
     SELECT N'PB.FK', fk.name COLLATE DATABASE_DEFAULT,
            CONCAT(OBJECT_NAME(fk.referenced_object_id) COLLATE DATABASE_DEFAULT, N'|', fk.delete_referential_action)
     FROM sys.foreign_keys fk
-    WHERE fk.name IN (N'FK_ProductBarcodes_Product', N'FK_ProductBarcodes_ProductUnit')
+    WHERE fk.name IN (N'FK_ProductBarcodes_Product', N'FK_ProductBarcodes_Product_Unit')
+      AND fk.delete_referential_action = 0 -- NO ACTION: لا CASCADE في تاريخ الباركود أبدًا
 ) t
 ORDER BY Kind, Name;";
         using var reader = await cmd.ExecuteReaderAsync();

@@ -602,6 +602,12 @@ public partial class SaylDbContext : DbContext
 
             entity.HasIndex(e => new { e.ProductId, e.Name }, "UQ_ProductUnits_Product_Name").IsUnique();
 
+            // Upgrade_24: المرشّح المركّب (منتج، وحدة منتجِه) — UNIQUE CONSTRAINT
+            // على مستوى المحرك يُقيد عليه FK_ProductBarcodes_Product_Unit المركّب
+            // (المفتاح البديل هو تعيين EF الصحيح لقيد UNIQUE في sys.key_constraints).
+            entity.HasAlternateKey(e => new { e.ProductId, e.ProductUnitId })
+                .HasName("UQ_ProductUnits_Product_UnitId");
+
             entity.HasIndex(e => e.ProductId, "UQ_ProductUnits_Base")
                 .IsUnique()
                 .HasFilter("[IsBase] = 1");
@@ -647,10 +653,16 @@ public partial class SaylDbContext : DbContext
                 .OnDelete(DeleteBehavior.Restrict)
                 .HasConstraintName("FK_ProductBarcodes_Product");
 
+            // Upgrade_24: المفتاح الأجنبي مركّب (ProductId, ProductUnitId) →
+            // UQ_ProductUnits_Product_UnitId — المحرك يرفض أي صف باركود يشير
+            // إلى وحدة ليست من وحدات منتجِه (كان المفتاحان مستقلَّين فيُمكن
+            // مسح رمز منتج أن يحلّ إلى وحدة منتج آخر). NO ACTION (Restrict):
+            // التاريخ المحاسبي لا يُحذف تسلسليًا عبر الوحدات.
             entity.HasOne(d => d.ProductUnit).WithMany()
-                .HasForeignKey(d => d.ProductUnitId)
+                .HasForeignKey(d => new { d.ProductId, d.ProductUnitId })
+                .HasPrincipalKey(d => new { d.ProductId, d.ProductUnitId })
                 .OnDelete(DeleteBehavior.Restrict)
-                .HasConstraintName("FK_ProductBarcodes_ProductUnit");
+                .HasConstraintName("FK_ProductBarcodes_Product_Unit");
         });
 
         modelBuilder.Entity<Role>(entity =>

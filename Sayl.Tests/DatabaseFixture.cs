@@ -14,7 +14,7 @@ public class DatabaseCollection : ICollectionFixture<DatabaseFixture> { }
 /// تُبنى من SaylDB.sql (مع استبدال اسم القاعدة وحذف سطر UnitCost
 /// كي يُنشئه سكربت Upgrade_11 نفسه — فيُختبر الترحيل أيضًا)،
 /// ثم تُطبَّق سكربتات الترقية بالترتيب من Upgrade_11 حتى
-/// Upgrade_23_ProductBarcodes كي تطابق حالة الإنتاج.
+/// Upgrade_24_BarcodeUnitIntegrity كي تطابق حالة الإنتاج.
 ///
 /// السلامة:
 /// - اسم القاعدة عشوائي لكل رَن (SaylCogsTest_{hex}) فلا يتصادم رَنان متوازيان
@@ -80,6 +80,8 @@ public sealed partial class DatabaseFixture : IAsyncLifetime
             ExecuteBatches(LoadUpgrade22Script());
             // باركودات المنتج: جدول ProductBarcodes + ترحيل الباركود الإرثي (المرحلة 5)
             ExecuteBatches(LoadUpgrade23Script());
+            // سلامة ربط الباركود بوحدة منتجِه: مرشّح مركّب + FK مركّب (Upgrade_24)
+            ExecuteBatches(LoadUpgrade24Script());
             // بوابة فشل-آمن: الهوية يجب أن تُتحقق قبل أن يلمس أي اختبار البيانات
             VerifyTestDatabaseIdentity();
             return Task.CompletedTask;
@@ -191,6 +193,9 @@ public sealed partial class DatabaseFixture : IAsyncLifetime
 
     private static string LoadUpgrade23Script() =>
         File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_23_ProductBarcodes.sql"));
+
+    private static string LoadUpgrade24Script() =>
+        File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_24_BarcodeUnitIntegrity.sql"));
 
     /// <summary>
     /// إسقاط قاعدة اختبار بالاسم المطلوب — بعد حاجزين إلزاميين:

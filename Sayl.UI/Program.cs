@@ -155,8 +155,9 @@ namespace Sayl.UI
         /// لذا يعاد المحاولة حتى 6 مرات قبل الاستسلام.
         /// عند الفشل النهائي: رسالة واضحة ثم الاستمرار — LoginForm يُظهر خطأ
         /// الاتصال بوضوح، والإقلاع التالي يعيد محاولة الإنشاء تلقائيًا. الاستثناء
-        /// الوحيد: فشل ترقية أعمدة الكميات (Upgrade_22) حرج — بعد استنفاد المحاولات
-        /// يُرفض الإقلاع (لا إطلاق برنامج الكميات الكسرية فوق مخطط INT/مقطوع).
+        /// الوحيد: فشل ترقية أعمدة الكميات (Upgrade_22) وترحيل الباركودات
+        /// (Upgrade_23) حرجان — بعد استنفاد المحاولات يُرفض الإقلاع (لا إطلاق
+        /// برنامج الكميات الكسرية أو البيع بالمسح فوق مخطط مقطوع/غير مكتمل).
         /// </summary>
         private static bool EnsureOwnerSetup()
         {
@@ -175,6 +176,10 @@ namespace Sayl.UI
                     // اللافتة تُرتفع قبل ناداء الترقية وتُخفَض بعد نجاحها فقط — فالمرور
                     // اللاحق الذي يفشل قبل الترقية لا يزيلها (آخر معلوم للترحيل فشل/مجهول).
                     bool quantityMigrationAttempted = false;
+                    // Upgrade_23 كذلك: فشل ترحيل الباركودات فادح (لا إقلاع فوق مخطط
+                    // مقطوع — preflight الاصطدام أو فشل القيد يترك القاعدة بلا
+                    // باركودات مُرحَّلة فالبيع بالمسح معطَّل بصمت = خطر محاسبي).
+                    bool barcodeMigrationAttempted = false;
 
                     try
                     {
@@ -208,9 +213,13 @@ namespace Sayl.UI
 
                         // باركودات المنتج (ProductBarcodes + ترحيل الباركود الإرثي —
                         // المرحلة 5): idempotent كذلك، وتشترط وجود جدول الوحدات
-                        // (اعتماد FK) فتُنادى بعد ضمانات المرحلة 3. فشلها غير حرج
-                        // كجيرانها — الإقلاع القادم يعيد المحاولة.
+                        // (اعتماد FK) فتُنادى بعد ضمانات المرحلة 3. فشلها فادح مثل
+                        // Upgrade_22: الترحيل داخل معاملة + preflight اصطدام يُرمي
+                        // رسالة تسمّي القيم المتصادمة — الاستمرار الصامت فوق قاعدة
+                        // بترحيل باركود مقطوع يعطّل البيع بالمسح بصمت.
+                        barcodeMigrationAttempted = true;
                         productService.EnsureProductBarcodesSchemaAsync().GetAwaiter().GetResult();
+                        barcodeMigrationAttempted = false; // نجحت — ما بعدها يبقى غير حرج كالسابق
 
                         // ساعة المتجر المركزية: المضيف يسجّل توقيته، والطرفي يقرأه —
                         // فشل الساعة حرج (fail-closed): لا يعمل البرنامج إطلاقًا على
@@ -264,7 +273,7 @@ namespace Sayl.UI
                     }
                     catch (Exception ex)
                     {
-                        LogError(quantityMigrationAttempted ? "QTY_MIGRATION" : "OWNER_SETUP", ex);
+                        LogError(barcodeMigrationAttempted ? "BARCODE_MIGRATION" : (quantityMigrationAttempted ? "QTY_MIGRATION" : "OWNER_SETUP"), ex);
                         if (attempt >= 6)
                         {
                             if (quantityMigrationAttempted)
@@ -286,6 +295,28 @@ namespace Sayl.UI
                                     // لا شيء أخطر من فشل إظهار رسالة الخطأ نفسها
                                 }
                                 return false; // فشل الترقية حرج — لا استمرار في الإقلاع
+                            }
+
+                            if (barcodeMigrationAttempted)
+                            {
+                                // ترحيل الباركودات فشل بعد كل المحاولات — رفض الإقلاع
+                                // (نمط Upgrade_22): الاستمرار فوق قاعدة بترحيل مقطوع
+                                // يعطّل البيع بالمسح بصمت. رسالة preflight تسمّي القيم
+                                // المتصادمة إن كان الفشل اصطدامًا (لا إخفاء للتشخيص).
+                                try
+                                {
+                                    MessageBox.Show(
+                                        "فشل ترقية باركودات المنتج (Upgrade_23) — لن يعمل البرنامج على قاعدة بترحيل باركود غير مكتمل أو قيم متصادمة.\n" +
+                                        "أصلح المشكلة (القيم الإرثية المتصادمة/الاتصال/الصلاحيات) ثم أعد تشغيل البرنامج.\n" + ex.Message,
+                                        AppLang.T("Common.Title.Error"), MessageBoxButtons.OK, MessageBoxIcon.Error,
+                                        MessageBoxDefaultButton.Button1,
+                                        MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign);
+                                }
+                                catch
+                                {
+                                    // لا شيء أخطر من فشل إظهار رسالة الخطأ نفسها
+                                }
+                                return false; // فشل الترحيل حرج — لا استمرار في الإقلاع
                             }
 
                             // كل المحاولات فشلت — رسالة اتصال صريحة، بلا أي شاشة إنشاء

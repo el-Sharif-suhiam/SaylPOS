@@ -117,6 +117,78 @@ WHERE NOT EXISTS (
         // Products.Barcode وفهرساه يبقيان: مرآة كتابة-عبر للرمز النشط صاحب
         // أدنى ProductBarcodeId (نفس نمط Product.Unit المرآة لصف الأساس).
         public const string EnsureProductBarcodesSchemaSql = @"
+-- ═══ Preflight قبل أي DDL (توأم Upgrade_23 — نفس الفرعان حرفيًا) ═══
+-- اصطدام التطبيع (قيمتان إرثيتان تتطابقان بعد LTRIM/RTRIM، أو مرشَّح
+-- يطابق رمزًا نشطًا على منتج آخر) يُكشف قبل إنشاء أي كائن ويُجهض
+-- THROW رسالته تسمّي القيم والمعرفات — لا اختيار صامت ولا حالة مقطوعة.
+-- فرعان لأن الاستعلام الذي يشير إلى جدول مفقود يفشل 208 عند تنفيذه
+-- (حل الأسماء المؤجَّل): بلا جدول يكفي فحص مرشَّح-بمرشَّح، ومع الجدول
+-- يُضاف حارس NOT EXISTS للمرشَّحين وفحص الرمز النشط القائم.
+-- Preflight لا يُنفَّذ إلا على صفوف مرشَّحة للترحيل فعلًا — القاعدة
+-- المُرحَّلة كاملةً تمرّ بلا فحص ولا إجهاض (idempotency).
+IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NULL
+   AND OBJECT_ID(N'dbo.ProductUnits', N'U') IS NOT NULL
+BEGIN
+    DECLARE @pbConflicts nvarchar(max) = N'';
+    SELECT @pbConflicts = @pbConflicts
+        + CASE WHEN @pbConflicts = N'' THEN N'' ELSE N'; ' END
+        + N'''' + LTRIM(RTRIM(p.Barcode)) + N''': ProductId=' + CAST(p.ProductId AS nvarchar(20))
+    FROM dbo.Products p
+    JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
+    WHERE p.Barcode IS NOT NULL
+      AND LTRIM(RTRIM(p.Barcode)) <> N''
+      AND EXISTS (
+          SELECT 1 FROM dbo.Products p2
+          JOIN dbo.ProductUnits base2 ON base2.ProductId = p2.ProductId AND base2.IsBase = 1
+          WHERE p2.ProductId <> p.ProductId
+            AND p2.Barcode IS NOT NULL
+            AND LTRIM(RTRIM(p2.Barcode)) <> N''
+            AND LTRIM(RTRIM(p2.Barcode)) = LTRIM(RTRIM(p.Barcode)));
+
+    IF @pbConflicts <> N''
+    BEGIN
+        DECLARE @msgA nvarchar(2048) =
+            N'Upgrade_23: منتجان بباركودين إرثيين يتطابقان بعد قصّ الأطراف (LTRIM/RTRIM) — الترحيل الثاني كان سينتهك فهرس التفرّد بعد قيام الجدول (حالة مقطوعة). أصلح القيم الإرثية يدويًا (لا اختيار صامت): ' + @pbConflicts;
+        THROW 51023, @msgA, 1;
+    END;
+END;
+ELSE IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
+     AND OBJECT_ID(N'dbo.ProductUnits', N'U') IS NOT NULL
+BEGIN
+    DECLARE @pbConflictsB nvarchar(max) = N'';
+    SELECT @pbConflictsB = @pbConflictsB
+        + CASE WHEN @pbConflictsB = N'' THEN N'' ELSE N'; ' END
+        + N'''' + LTRIM(RTRIM(p.Barcode)) + N''': ProductId=' + CAST(p.ProductId AS nvarchar(20))
+    FROM dbo.Products p
+    JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
+    WHERE p.Barcode IS NOT NULL
+      AND LTRIM(RTRIM(p.Barcode)) <> N''
+      AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
+                      WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))
+      AND (EXISTS (
+              SELECT 1 FROM dbo.Products p2
+              JOIN dbo.ProductUnits base2 ON base2.ProductId = p2.ProductId AND base2.IsBase = 1
+              WHERE p2.ProductId <> p.ProductId
+                AND p2.Barcode IS NOT NULL
+                AND LTRIM(RTRIM(p2.Barcode)) <> N''
+                AND LTRIM(RTRIM(p2.Barcode)) = LTRIM(RTRIM(p.Barcode))
+                AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b2
+                                WHERE b2.ProductId = p2.ProductId
+                                  AND b2.Barcode = LTRIM(RTRIM(p2.Barcode))))
+        OR EXISTS (
+              SELECT 1 FROM dbo.ProductBarcodes b3
+              WHERE b3.Barcode = LTRIM(RTRIM(p.Barcode))
+                AND b3.IsActive = 1
+                AND b3.ProductId <> p.ProductId));
+
+    IF @pbConflictsB <> N''
+    BEGIN
+        DECLARE @msgB nvarchar(2048) =
+            N'Upgrade_23: باركود إرثي مرشَّح للترحيل يتطابق بعد قصّ الأطراف مع مرشَّح آخر أو مع رمز نشط قائم على منتج آخر — الترحيل كان سينتهك فهرس التفرّد (حالة مقطوعة). أصلح القيم الإرثية يدويًا (لا اختيار صامت): ' + @pbConflictsB;
+        THROW 51023, @msgB, 1;
+    END;
+END;
+
 IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NULL
 BEGIN
     CREATE TABLE dbo.ProductBarcodes
@@ -145,6 +217,38 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_ProductBarcodes_Produ
                AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
     CREATE INDEX IX_ProductBarcodes_Product ON dbo.ProductBarcodes(ProductId);
 
+/* ═══ Upgrade_24: سلامة ربط الباركود بوحدة منتجِه (توأم السكربت حرفيًا) ═══
+   كان المفتاحان الأجنحيان مستقلَّين فيُمكن لصف باركود على المنتج (أ)
+   أن يشير إلى وحدة منتج (ب). العلاج بنيوي على مستوى المحرك:
+   1) المرشّح المركّب UQ_ProductUnits_Product_UnitId (ProductId,
+      ProductUnitId) على ProductUnits — PK يغطي ProductUnitId وحده
+      وهذا يضيف زوج (منتج، وحدة منتجِه) مرشّحًا تُقيد عليه سلامة.
+   2) استبدال المفتاح الأحادي بمركّب FK_ProductBarcodes_Product_Unit
+      → المحرك يرفض (547) أي صف يشير إلى وحدة ليست من وحدات منتجِه.
+   NO ACTION (لا CASCADE إطلاقًا): تاريخ الباركود محاسبي — لا حذف
+   تسلسلي عبر الوحدات (نمط FK_ProductBarcodes_Product).
+   كل خطوة بحارس مستوى كائن مستقل — إعادة التشغيل لا تسقط ولا تعيد
+   قيدًا قائمًا. على قاعدة مُرقَّاة بالسكربت كلاهما موجود = صفر DDL. */
+IF NOT EXISTS (SELECT 1 FROM sys.key_constraints
+               WHERE name = N'UQ_ProductUnits_Product_UnitId'
+                 AND parent_object_id = OBJECT_ID(N'dbo.ProductUnits'))
+    ALTER TABLE dbo.ProductUnits
+        ADD CONSTRAINT UQ_ProductUnits_Product_UnitId UNIQUE (ProductId, ProductUnitId);
+
+IF EXISTS (SELECT 1 FROM sys.foreign_keys
+           WHERE name = N'FK_ProductBarcodes_ProductUnit'
+             AND parent_object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
+    ALTER TABLE dbo.ProductBarcodes DROP CONSTRAINT FK_ProductBarcodes_ProductUnit;
+
+IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys
+               WHERE name = N'FK_ProductBarcodes_Product_Unit'
+                 AND parent_object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
+    ALTER TABLE dbo.ProductBarcodes
+        ADD CONSTRAINT FK_ProductBarcodes_Product_Unit
+        FOREIGN KEY (ProductId, ProductUnitId)
+        REFERENCES dbo.ProductUnits (ProductId, ProductUnitId);
+        -- NO ACTION افتراضيًا: تاريخ الباركود لا يُحذف تسلسليًا عبر الوحدات
+
 /* ترحيل الباركود الإرثي: كل Products.Barcode غير NULL يصبح صفًا نشطًا
    مرتبطًا بصف أساس الوحدة. قصّ الأطراف LTRIM(RTRIM) هو التطبيع الموثَّق
    (نفس قاعدة NormalizeBarcode في الخدمة) — القيم الإرثية الملوثة
@@ -163,8 +267,51 @@ WHERE p.Barcode IS NOT NULL
                   WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))";
 
         /// <summary>يضمن جدول باركودات المنتج + ترحيل الباركود الإرثي على أي قاعدة — يُنادى عند الإقلاع بعد EnsureProductUnitsSchemaAsync.</summary>
+        /// <remarks>الترحيل داخل معاملة صريحة + قفل تطبيقي مسمّى (نمط
+        /// EnsureQuantityColumnsDecimalAsync): كل طرفية تنادى هذه عند إقلاعها —
+        /// sp_getapplock Exclusive بمالك المعاملة يُتسلسل الطرفيات المتوازية
+        /// على قاعدة مشتركة، وpreflight الاصطدام + كل DDL/DML يتراجع كليًا عند
+        /// أي فشل (لا جدول ولا صفوف جزئية) ثم يُرمى الخطأ — فشل الترقية يمنع
+        /// الإقلاع الصامت فوق مخطط مقطوع (Program.cs يرفض الإقلاع عند رميه).</remarks>
         public async Task EnsureProductBarcodesSchemaAsync()
-            => await _dbContext.Database.ExecuteSqlRawAsync(EnsureProductBarcodesSchemaSql);
+        {
+            // التزامن: قفل تطبيقي مسمّى بمالك المعاملة داخل BeginTransaction على
+            // اتصال السياق نفسه — ينطلق تلقائيًا عند الالتزام/التراجع حتى مع سقوط
+            // الاتصال (لا تسريب)، وDDL الترقية كله يتراجع كليًا عند أي فشل.
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync();
+
+            var lockConn = (Microsoft.Data.SqlClient.SqlConnection)_dbContext.Database.GetDbConnection();
+            int lockResult;
+            using (var cmd = lockConn.CreateCommand())
+            {
+                cmd.Transaction = (Microsoft.Data.SqlClient.SqlTransaction)_dbContext.Database.CurrentTransaction!.GetDbTransaction();
+                cmd.CommandText = "DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource = N'Upgrade23ProductBarcodes', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 60000; SELECT @r";
+                lockResult = (int)(await cmd.ExecuteScalarAsync())!;
+            }
+
+            if (lockResult < 0)
+            {
+                // مهلة القفل (60 ثانية): فشل يُعاد للمستدعي — حلقة الإقلاع تعيد
+                // المحاولة، والفائز بالقفل يكون أتمّ الترقية فتعيد المحاولة
+                // الحواجز المستوفاة (لا-عملية).
+                await transaction.RollbackAsync();
+                throw new InvalidOperationException(
+                    "Upgrade_23: تعذّر قسط قفل ترقية باركودات المنتج (طرفية أخرى قيد الترحيل) — أعد المحاولة.");
+            }
+
+            try
+            {
+                // preflight الاصطدام والحواجز داخل الدفعة تُجرى بعد القسط على القفل —
+                // لا سباق ترحيل مزدوج بين طرفيتين متوازيتين على قاعدة مشتركة.
+                await _dbContext.Database.ExecuteSqlRawAsync(EnsureProductBarcodesSchemaSql);
+                await transaction.CommitAsync();
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                throw; // فشل ترقية حقيقي (اصطدام preflight/قيد) يتراجع كليًا ثم يُرمى
+            }
+        }
 
         // ═══ ترقية لقطات وحدة الإدخال على InvoiceItems (المرحلة 3 — idempotent) ═══
         // أعمدة NULL فقط: الصفوف الإرثية تبقى NULL ولا تُختلق لها وحدة (لا backfill).

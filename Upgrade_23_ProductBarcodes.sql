@@ -31,10 +31,23 @@
    في السكربت نفسه — الفهرس يجب أن يكون قائمًا كي لا يُدخِل الترحيل
    قيمة إرثية مكرّرة مرتين.
 
+   ⚠ Preflight قبل أي DDL (لا حالة مقطوعة أبدًا): الترحيل يقصّ أطراف
+   القيم LTRIM(RTRIM) فقيمتان إرثيتان مختلفتان بالمسافات فقط قد
+   تتطابقا بعد التطبيع — والمرة الثانية تنتهك UQ_ProductBarcodes_Barcode_Active
+   بعد قيام الجدول والفهارس = نصف مخطط بلا تراجع. العلاج: كشف الاصطدام
+   قبل أي إنشاء (قيمتا منتجَين تتطابقان بعد التطبيع، أو قيمة مُرشَّحة
+   تطابق رمزًا نشطًا قائمًا على منتج آخر) — يُجهض THROW رسالته تسمّي
+   القيم والمعرفات المتصادمة (لا إسقاط ولا اختيار صامت لصف واحد)،
+   ثم الجدول والفهارس والترحيل كلها داخل معاملة صريحة واحدة: أي فشل
+   يتراجع كليًا (لا جدول ولا فهرس ولا صفوف جزئية)، وإعادة التشغيل
+   تعيد المحاولة من الصفر بعد إصلاح البيانات.
+
    Idempotent - إعادة تشغيله بلا ضرر (حوارا OBJECT_ID/sys.indexes
    على مستوى الكائن — لكل فهرس حارس مستقل خارج كتلة الجدول فالفهرس
    المفقود يُرمَّم حتى لو كان الجدول قائمًا — وNOT EXISTS على مستوى
-   صفوف الترحيل). الترحيل يقصّ أطراف القيمة الإرثية LTRIM(RTRIM) —
+   صفوف الترحيل). Preflight الاصطدام لا يُنفَّذ إلا على صفوف مرشَّحة
+   للترحيل فعلًا — القاعدة المُرحَّلة كاملةً تمرّ بلا فحص ولا إجهاض.
+   الترحيل يقصّ أطراف القيمة الإرثية LTRIM(RTRIM) —
    التطبيع الموثَّق نفسه لـNormalizeBarcode في الخدمة: القيم الملوثة
    بالمسافات تشفى ذاتيًا والباركود الفراغي لا صف له، بدل إجهاض كل
    إقلاع بانتهاك الفهرس أو قيود CHECK.
@@ -51,6 +64,88 @@
 SET QUOTED_IDENTIFIER ON;
 SET ANSI_NULLS ON;
 GO
+
+-- ═══ Preflight قبل أي DDL: اصطدام التطبيع يُكشف قبل إنشاء أي كائن ═══
+-- فرعان لا مرجع للجدول قبل وجوده (حل الأسماء المؤجَّل يجعل استعلامًا
+-- يشير إلى جدول مفقود يفشل 208 عند تنفيذه — الفحص بلا جدول يكفي
+-- اصطدام مرشَّح-بمرشَّح): 
+-- (أ) الجدول مفقود: المرشَّحون = كل منتج بباركود إرثي صالح — اصطدام
+--     إن اشترك منتجان بقيمة مُقصوصة واحدة.
+-- (ب) الجدول قائم: المرشَّحون بحارس NOT EXISTS (المُرحَّل يستثنى) —
+--     اصطدام إن اشترك مرشَّحان بقيمة واحدة أو طابق مرشَّح رمزًا نشطًا
+--     قائمًا على منتج آخر.
+-- كلاهما بشرط وجود ProductUnits (مرشَّح بلا صف أساس لا يُرحَّل أصلًا —
+-- ترتيب الإقلاع يكمل صفوف الأساس قبل هذه الترقية)؛ وغياب الوحدات
+-- يُترك لفشل إنشاء الجدول بـFK الموجَّه (رسالة المحرك نفسها).
+IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NULL
+   AND OBJECT_ID(N'dbo.ProductUnits', N'U') IS NOT NULL
+BEGIN
+    DECLARE @pbConflicts nvarchar(max) = N'';
+    SELECT @pbConflicts = @pbConflicts
+        + CASE WHEN @pbConflicts = N'' THEN N'' ELSE N'; ' END
+        + N'''' + LTRIM(RTRIM(p.Barcode)) + N''': ProductId=' + CAST(p.ProductId AS nvarchar(20))
+    FROM dbo.Products p
+    JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
+    WHERE p.Barcode IS NOT NULL
+      AND LTRIM(RTRIM(p.Barcode)) <> N''
+      AND EXISTS (
+          SELECT 1 FROM dbo.Products p2
+          JOIN dbo.ProductUnits base2 ON base2.ProductId = p2.ProductId AND base2.IsBase = 1
+          WHERE p2.ProductId <> p.ProductId
+            AND p2.Barcode IS NOT NULL
+            AND LTRIM(RTRIM(p2.Barcode)) <> N''
+            AND LTRIM(RTRIM(p2.Barcode)) = LTRIM(RTRIM(p.Barcode)));
+
+    IF @pbConflicts <> N''
+    BEGIN
+        DECLARE @msgA nvarchar(2048) =
+            N'Upgrade_23: منتجان بباركودين إرثيين يتطابقان بعد قصّ الأطراف (LTRIM/RTRIM) — الترحيل الثاني كان سينتهك فهرس التفرّد بعد قيام الجدول (حالة مقطوعة). أصلح القيم الإرثية يدويًا (لا اختيار صامت): ' + @pbConflicts;
+        THROW 51023, @msgA, 1;
+    END;
+END;
+ELSE IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
+     AND OBJECT_ID(N'dbo.ProductUnits', N'U') IS NOT NULL
+BEGIN
+    DECLARE @pbConflictsB nvarchar(max) = N'';
+    SELECT @pbConflictsB = @pbConflictsB
+        + CASE WHEN @pbConflictsB = N'' THEN N'' ELSE N'; ' END
+        + N'''' + LTRIM(RTRIM(p.Barcode)) + N''': ProductId=' + CAST(p.ProductId AS nvarchar(20))
+    FROM dbo.Products p
+    JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
+    WHERE p.Barcode IS NOT NULL
+      AND LTRIM(RTRIM(p.Barcode)) <> N''
+      AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
+                      WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))
+      AND (EXISTS (
+              SELECT 1 FROM dbo.Products p2
+              JOIN dbo.ProductUnits base2 ON base2.ProductId = p2.ProductId AND base2.IsBase = 1
+              WHERE p2.ProductId <> p.ProductId
+                AND p2.Barcode IS NOT NULL
+                AND LTRIM(RTRIM(p2.Barcode)) <> N''
+                AND LTRIM(RTRIM(p2.Barcode)) = LTRIM(RTRIM(p.Barcode))
+                AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b2
+                                WHERE b2.ProductId = p2.ProductId
+                                  AND b2.Barcode = LTRIM(RTRIM(p2.Barcode))))
+        OR EXISTS (
+              SELECT 1 FROM dbo.ProductBarcodes b3
+              WHERE b3.Barcode = LTRIM(RTRIM(p.Barcode))
+                AND b3.IsActive = 1
+                AND b3.ProductId <> p.ProductId));
+
+    IF @pbConflictsB <> N''
+    BEGIN
+        DECLARE @msgB nvarchar(2048) =
+            N'Upgrade_23: باركود إرثي مرشَّح للترحيل يتطابق بعد قصّ الأطراف مع مرشَّح آخر أو مع رمز نشط قائم على منتج آخر — الترحيل كان سينتهك فهرس التفرّد (حالة مقطوعة). أصلح القيم الإرثية يدويًا (لا اختيار صامت): ' + @pbConflictsB;
+        THROW 51023, @msgB, 1;
+    END;
+END;
+GO
+
+-- ═══ الجدول والفهارس والترحيل داخل معاملة صريحة واحدة: أي فشل يتراجع كليًا ═══
+-- (لا جدول ولا فهرس ولا صفوف جزئية — إعادة التشغيل بعد إصلاح البيانات
+-- تجد قاعدة نظيفة وتعيد الانتقال من الصفر).
+BEGIN TRY
+BEGIN TRANSACTION;
 
 IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NULL
 BEGIN
@@ -70,15 +165,14 @@ CREATE TABLE dbo.ProductBarcodes
     CONSTRAINT UQ_ProductBarcodes_Product_Barcode UNIQUE (ProductId, Barcode)
 );
 END;
-GO
+
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UQ_ProductBarcodes_Barcode_Active'
                AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
     CREATE UNIQUE INDEX UQ_ProductBarcodes_Barcode_Active ON dbo.ProductBarcodes(Barcode) WHERE IsActive = 1;
-GO
+
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_ProductBarcodes_Product'
                AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
     CREATE INDEX IX_ProductBarcodes_Product ON dbo.ProductBarcodes(ProductId);
-GO
 -- Legacy migration: copy Products.Barcode to the product's base unit row.
 -- Edge-trim LTRIM(RTRIM) is the documented normalization (same rule as the
 -- service's NormalizeBarcode) — whitespace-polluted legacy values self-heal
@@ -100,4 +194,11 @@ WHERE p.Barcode IS NOT NULL
   AND LTRIM(RTRIM(p.Barcode)) <> N''
   AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
                   WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)));
+
+COMMIT TRANSACTION;
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+    THROW; -- الخطأ الأصلي (ترحيل أو قيد) يُرمى كما هو — لا ابتلاع ولا حالة مقطوعة
+END CATCH;
 GO

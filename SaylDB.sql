@@ -265,7 +265,10 @@ CREATE TABLE ProductUnits
     CONSTRAINT FK_ProductUnits_Product FOREIGN KEY (ProductId) REFERENCES Products(ProductId),
     CONSTRAINT CK_ProductUnits_Factor CHECK (FactorToBase > 0),
     CONSTRAINT CK_ProductUnits_BaseFactor CHECK (IsBase = 0 OR FactorToBase = 1),
-    CONSTRAINT UQ_ProductUnits_Product_Name UNIQUE (ProductId, Name)
+    CONSTRAINT UQ_ProductUnits_Product_Name UNIQUE (ProductId, Name),
+    -- Upgrade_24: المرشّح المركّب (منتج، وحدة منتجِه) — يُقيد عليه
+    -- FK_ProductBarcodes_Product_Unit فلا يشير باركود إلا لوحدة من وحدات منتجِه
+    CONSTRAINT UQ_ProductUnits_Product_UnitId UNIQUE (ProductId, ProductUnitId)
 );
 GO
 -- أساس واحد بالضبط لكل منتج: فهرس فريد مُرشَّح (نمط UQ_Products_Barcode)
@@ -292,7 +295,10 @@ CREATE TABLE ProductBarcodes
     CreatedAt DATETIME2 CONSTRAINT DF_ProductBarcodes_CreatedAt DEFAULT (SYSUTCDATETIME()),
 
     CONSTRAINT FK_ProductBarcodes_Product FOREIGN KEY (ProductId) REFERENCES Products(ProductId),
-    CONSTRAINT FK_ProductBarcodes_ProductUnit FOREIGN KEY (ProductUnitId) REFERENCES ProductUnits(ProductUnitId),
+    -- Upgrade_24: المفتاح الأجنبي مركّب (منتج، وحدة) → المرشّح المركّب أعلاه —
+    -- المحرك يرفض (547) أي صف يشير إلى وحدة ليست من وحدات منتجِه. NO ACTION:
+    -- تاريخ الباركود لا يُحذف تسلسليًا عبر الوحدات.
+    CONSTRAINT FK_ProductBarcodes_Product_Unit FOREIGN KEY (ProductId, ProductUnitId) REFERENCES ProductUnits(ProductId, ProductUnitId),
     CONSTRAINT CK_ProductBarcodes_Barcode CHECK (Barcode <> N''),
     CONSTRAINT CK_ProductBarcodes_BarcodeTrim CHECK (Barcode = LTRIM(RTRIM(Barcode))),
     CONSTRAINT UQ_ProductBarcodes_Product_Barcode UNIQUE (ProductId, Barcode)
@@ -914,6 +920,42 @@ VALUES (SCOPE_IDENTITY(), 500, 0, GETUTCDATE());
 -- (نفس INSERT لسكربت Upgrade_23_ProductBarcodes.sql — توأم تعريفي حرفي).
 -- مقصودًا بعد INSERT المخزون أعلاه: SCOPE_IDENTITY() في هذه الدفعة يظل
 -- معناه كما كان قبل هذه المرحلة (آخر INSERT هوية هو المخزون).
+-- Preflight (توأم السكربت): التركيب الجديد لا رموزًا قائمة له (الجدول فارغ
+-- هنا) فاصطدام مرشَّح-مع-قائم مستحيل، لكن منتجَين بترميز مرجعي بذرِيّ
+-- يتطابقان بعد قصّ الأطراف كان الثاني منهما سينتهك فهرس التفرّد — الكشف
+-- قبل الإدخال برسالة تسمّي القيم والمعرفات (لا اختيار صامت).
+DECLARE @pbSeedConflicts nvarchar(max) = N'';
+SELECT @pbSeedConflicts = @pbSeedConflicts
+    + CASE WHEN @pbSeedConflicts = N'' THEN N'' ELSE N'; ' END
+    + N'''' + LTRIM(RTRIM(p.Barcode)) + N''': ProductId=' + CAST(p.ProductId AS nvarchar(20))
+FROM dbo.Products p
+JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
+WHERE p.Barcode IS NOT NULL
+  AND LTRIM(RTRIM(p.Barcode)) <> N''
+  AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
+                  WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))
+  AND (EXISTS (
+          SELECT 1 FROM dbo.Products p2
+          JOIN dbo.ProductUnits base2 ON base2.ProductId = p2.ProductId AND base2.IsBase = 1
+          WHERE p2.ProductId <> p.ProductId
+            AND p2.Barcode IS NOT NULL
+            AND LTRIM(RTRIM(p2.Barcode)) <> N''
+            AND LTRIM(RTRIM(p2.Barcode)) = LTRIM(RTRIM(p.Barcode))
+            AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b2
+                            WHERE b2.ProductId = p2.ProductId
+                              AND b2.Barcode = LTRIM(RTRIM(p2.Barcode))))
+    OR EXISTS (
+          SELECT 1 FROM dbo.ProductBarcodes b3
+          WHERE b3.Barcode = LTRIM(RTRIM(p.Barcode))
+            AND b3.IsActive = 1
+            AND b3.ProductId <> p.ProductId));
+IF @pbSeedConflicts <> N''
+BEGIN
+    DECLARE @pbSeedMsg nvarchar(2048) =
+        N'SaylDB: منتجات بباركودات بذرية تتطابق بعد قصّ الأطراف — ترحيل Upgrade_23 كان سينتهك فهرس التفرّد. أصلح القيم الإرثية يدويًا (لا اختيار صامت): ' + @pbSeedConflicts;
+    THROW 51023, @pbSeedMsg, 1;
+END;
+
 INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive)
 SELECT p.ProductId, base.ProductUnitId, LTRIM(RTRIM(p.Barcode)) AS Barcode, 1
 FROM dbo.Products p
