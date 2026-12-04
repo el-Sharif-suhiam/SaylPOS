@@ -116,7 +116,7 @@ Project responsibilities and targets:
 | `Sayl.UI` | net10.0-windows (WinExe) | WinForms frontend. QuestPDF (PDF), ClosedXML (Excel), LiveChartsCore (dashboard charts) |
 | `PosLicensing` | net10.0-windows | Offline RSA-2048, machine-fingerprint-bound license validation |
 | `KeygenTool` | net10.0-windows | Vendor-only WinForms tool that issues licenses. Never shipped to customers |
-| `Sayl.Tests` | net10.0-windows | xUnit integration tests against LocalDB with randomized isolated test databases |
+| `Sayl.Tests` | net10.0-windows | xUnit integration tests (760 facts) against LocalDB with randomized isolated test databases |
 | `consol app` | net10.0 | E2E QA harness that drives full usage cycles through the real service layer |
 
 Notes:
@@ -219,10 +219,10 @@ Mechanisms in use:
 | Mechanism | Where | Purpose |
 |---|---|---|
 | Serializable transactions | Checkout, sell, adjust, batch transfer, payments, returns, POS session close, stock-count start/post, fiscal close | Prevents read-check-write races (parallel oversell, over-payment, double posting) |
-| `sp_getapplock` named locks | Stock-count open (`StockCountSession`, transaction-owned) and post (`StockCountPost`, session-owned) | Serializes stock-count operations across requests and app restarts |
+| `sp_getapplock` named locks | Stock-count open (`StockCountSession`, transaction-owned), post (`StockCountPost`, session-owned), and internal-barcode allocation (`InternalBarcodeAllocation`, Exclusive, transaction-owned) | Serializes stock-count operations and generated-code allocation across requests, terminals, and app restarts |
 | Atomic CAS-style UPDATE | Suspended invoice claim (status suspended to completed), POS session close, fiscal-year close, conditional batch decrement | First-writer-wins; concurrent duplicates see zero affected rows and fail safely |
 | Raw SQL atomic increments | `Inventory.QuantityAvailable`, `Batches.BatchQuantity`, `Suppliers.Balance` | Parallel receive/purchase/pay operations never lose increments |
-| Filtered unique indexes | One open POS session per user, one open count line per product, one reservation per (invoice, product), one account per employee | Database-level last line of defense |
+| Filtered unique indexes | One open POS session per user, one open count line per product, one reservation per (invoice, product), one account per employee, one active row per barcode value, and one generated row per internal barcode (`UQ_ProductBarcodes_Barcode_Generated` — permanent reservation even while deactivated) | Database-level last line of defense |
 | Unique-index catch-and-merge | Batch creation on receive/purchase/adjust/transfer (`UQ_Batches_Product_Batch`) | A parallel request that created the same batch converts the failure into an atomic quantity increase plus weighted-average cost merge |
 | Deadlock retry loop | `clsCheckoutService.ProcessCheckoutAsync` (SQL error 1205, 3 attempts) | Deadlocks are retryable, not user errors |
 | `UPDLOCK` balance reads | Customer/supplier payment collection | Parallel collectors wait instead of reading stale balances |

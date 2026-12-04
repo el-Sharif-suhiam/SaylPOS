@@ -43,7 +43,7 @@ All backend services are implemented. Remaining work is listed in TASK.md.
 - `KeygenTool`: vendor-only tool that issues licenses (never ship it).
 - `installer/`: Inno Setup script + build script; MAIN role installs app + SQL Express +
   SaylDB; TERMINAL role points an extra PC at the host's SQL instance over LAN.
-- `Sayl.Tests`: xUnit integration tests against real LocalDB with isolated per-run
+- `Sayl.Tests`: xUnit integration tests (760 facts) against real LocalDB with isolated per-run
   databases; `consol app` is a console E2E QA harness (scratch DB by default).
 - The top-level `Services/` folder is legacy leftover code, not part of the solution.
 
@@ -62,6 +62,12 @@ All backend services are implemented. Remaining work is listed in TASK.md.
   `StockCounts` (physical counts). The idempotency pair: the `StockCount` class's
   `PostedMovementId` links to the movement written with `StockMovements.SourceId =
   CountId`.
+- `ProductUnits` (one base unit per product + alternative units with `FactorToBase`;
+  alternative-unit prices are derived at read time from the product's base price —
+  base × factor — and legacy `PricePerUnit` values are never written or read) and
+  `ProductBarcodes` (multiple barcodes per product, each bound to a product unit by a
+  composite FK; `IsGenerated` internal `S…` codes are permanent reservations under a
+  4→8-digit escalating policy with an `InternalBarcodeAllocation` app lock).
 - `Expenses`, `POSSessions`, `CashMovements`, `Settings` (key/value, incl.
   `FiscalYearStart`/`FiscalYearClosedOn`/`TaxPercent`/`DefaultCreditLimit`),
   `SystemLogs` (audit), `CreditApprovals` (one manager approval per over-limit
@@ -70,9 +76,10 @@ All backend services are implemented. Remaining work is listed in TASK.md.
   represents a real overrun of a POSITIVE limit — legacy violating rows were
   transitioned to `burned`, never deleted).
 - Schema source of truth: `SaylDB.sql` (fresh installs only — safety gate aborts if any
-  table exists; no DROP statements). Idempotent `Upgrade_09..18` scripts migrate older
+  table exists; no DROP statements). Idempotent `Upgrade_09..25` scripts migrate older
   databases; the app also runs idempotent schema upgrades at startup (incl. the
-  one-time `Upgrade_16` credit-limit backfill guarded by a `Settings` marker).
+  one-time `Upgrade_16` credit-limit backfill guarded by a `Settings` marker and the
+  Upgrade_23/24/25 barcode tables and policy).
 - Documentation: `docs/database/` (overview, ER model, stored-procedure status).
 
 ## 5. Coding patterns

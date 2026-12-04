@@ -43,8 +43,27 @@ Products (1) ──(∞)── Batches (∞) ──(∞)── InvoiceItems (∞
 Products (1) ──(1)── Inventory
 Products (1) ──(∞)── StockMovements
 Products (1) ──(∞)── StockReservations (∞)──(1)── Invoices (suspended)
+Products (1) ──(∞)── ProductUnits (one base row)
+Products (1) ──(∞)── ProductBarcodes
+ProductUnits (1) ──(∞)── ProductBarcodes (composite FK)
 ```
 
+- `ProductUnits` — one base unit per product (`UQ_ProductUnits_Base`,
+  `CK_ProductUnits_BaseFactor` forces its factor to 1) plus alternative units with
+  `FactorToBase > 0` and per-product unique names (`UQ_ProductUnits_Product_Name`).
+  Alternative-unit sell prices are derived at read time from the product's base price
+  (base × factor) — the legacy `PricePerUnit` column is historical and is never
+  written or read by current code.
+- `ProductBarcodes` — several barcodes per product, each bound to a product unit.
+  `FK_ProductBarcodes_Product_Unit (ProductId, ProductUnitId)` is a **composite FK**
+  to `UQ_ProductUnits_Product_UnitId` on `ProductUnits`: a barcode can only point at
+  a unit of its own product (the plain `ProductId` FK and the composite FK coexist).
+  Uniqueness: `UQ_ProductBarcodes_Product_Barcode` (per product), one active row per
+  value (`UQ_ProductBarcodes_Barcode_Active`), and one generated row per value
+  regardless of activity (`UQ_ProductBarcodes_Barcode_Generated`) — an internal
+  generated `S…` code is a permanent reservation; deactivating it never frees the
+  value for reissue. No cascades anywhere: barcode history is never deleted through
+  a unit or product.
 - `Batches` — `UQ_Batches_Product_Batch` (ProductId, BatchNumber). `UnitCost`
   (nullable) is the per-batch acquisition cost and the source of COGS.
   `IsQuarantined` marks stock that exists but is not sellable.

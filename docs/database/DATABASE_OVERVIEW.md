@@ -22,7 +22,7 @@ Column defaults are `SYSUTCDATETIME()` (Upgrade_15; see §7).
 
 ## 2. Table Catalog
 
-24 tables.
+28 tables.
 
 | Table | Responsibility |
 |---|---|
@@ -33,11 +33,15 @@ Column defaults are `SYSUTCDATETIME()` (Upgrade_15; see §7).
 | `Roles` | Role name + `RoleValue` permission bitmask. `RoleId` is `TINYINT IDENTITY` |
 | `Users` | Login accounts, BCrypt `PasswordHash`, optional `EmployeeId` link, `MustChangePassword` |
 | `Products` | Stock items, services, manufactured goods. `BasePrice` (sell), `CostPrice` (last-purchase reference) |
+| `ProductUnits` | Multi-unit of measure: one base row per product (`IsBase = 1`, factor 1) plus alternative units with `FactorToBase`. Alternative-unit sell prices are **derived** at read time (base price × factor) — `PricePerUnit` is a legacy column kept for history, never written by current code |
+| `ProductBarcodes` | Multiple barcodes per product, each bound to a product unit via a composite FK. `IsGenerated` marks internal codes as permanent reservations (deactivated ones are never reissued). Generation follows the 4→8-digit escalating policy with an `sp_getapplock` allocation lock (Upgrade_25) |
 | `Batches` | Lot control: batch number, expiry, quantity, `UnitCost` (acquisition cost — COGS source), `IsQuarantined` |
 | `Inventory` | Per-product stock summary: available, reserved, `LastCountedAt` |
 | `StockReservations` | Reservation ownership per (suspended invoice, product) |
 | `Invoices` | Unified header for `sale`, `purchase`, `customer_return`, `supplier_return`; status, payment status, amounts, session and original-invoice links |
-| `InvoiceItems` | Line items with `BatchId`, `ItemPrice`, `ItemCost` (effective unit cost) |
+| `InvoiceItems` | Line items with `BatchId`, `ItemPrice`, `ItemCost` (effective unit cost); unit snapshot columns (`UnitName`, `UnitFactorToBase`, `EnteredQuantity`, Upgrade_21) freeze the unit text each line was recorded with |
+| `CreditApprovals` | One manager approval per over-limit credit sale; consumed exactly once via CAS inside the checkout transaction; `CK_CreditApprovals_GrantPolicy` (Upgrade_18) requires a granted row to represent a real overrun of a positive limit |
+| `InvoiceNumberCounters` | Annual per-type invoice numbering counters (Upgrade_19) |
 | `Payments` | `income`/`outcome` cash records linked to an invoice or a party; `SessionId` attributes the cash to a drawer |
 | `StockMovements` | Immutable audit log of every stock change (`purchase`, `sale`, `customer_return`, `supplier_return`, `adjustment_in`, `adjustment_out`) with `SourceType`/`SourceId` provenance |
 | `StockCounts` | Physical count lines: book snapshot, counted quantity, book-at-count snapshot, posting flags, `PostedMovementId` |
@@ -71,6 +75,9 @@ erDiagram
     INVOICES ||--o{ PAYMENTS : "InvoiceId"
     INVOICES ||--o{ STOCKRESERVATIONS : "InvoiceId"
     INVOICES |o--o| INVOICES : "OriginalInvoiceId (returns)"
+    PRODUCTS ||--o{ PRODUCTUNITS : "ProductId (one base row)"
+    PRODUCTUNITS ||--o{ PRODUCTBARCODES : "(ProductId, ProductUnitId)"
+    PRODUCTS ||--o{ PRODUCTBARCODES : "ProductId"
     POSSESSIONS ||--o{ INVOICES : "SessionId"
     POSSESSIONS ||--o{ PAYMENTS : "SessionId"
     POSSESSIONS ||--o{ CASHMOVEMENTS : "SessionId"
@@ -95,6 +102,11 @@ Relationship notes:
 - `StockCounts.PostedMovementId` and `StockMovements.SourceId` form the stock-count
   idempotency pair; `PostedMovementId` has **no FK** (the movement may be written in
   a different transaction than the flag update).
+- `ProductBarcodes` carries a **composite foreign key** `FK_ProductBarcodes_Product_Unit
+  (ProductId, ProductUnitId)` → `UQ_ProductUnits_Product_UnitId` on `ProductUnits`
+  (Upgrade_24): a barcode can only point at a unit of its own product. The plain
+  `ProductId` FK and the composite FK coexist; neither cascades — barcode rows are
+  deactivated, never silently deleted through a unit or product.
 
 ## 4. Unique Constraints and Important Indexes
 
@@ -108,13 +120,19 @@ Relationship notes:
 | `UX_Users_OnePerEmployee` | `Users` | One account per employee (`WHERE EmployeeId IS NOT NULL`) |
 | `parties_email_unique` | `Parties` | Unique email when present (`WHERE Email IS NOT NULL`) |
 | `UQ_Products_Barcode` | `Products` | Unique barcode when present |
+| `UQ_ProductBarcodes_Barcode_Active` | `ProductBarcodes` | One active row per barcode value (`WHERE IsActive = 1`) — a deactivated code may be reused; see the generated-code guard below |
+| `UQ_ProductBarcodes_Barcode_Generated` | `ProductBarcodes` | One generated row per barcode value **regardless of activity** (`WHERE IsGenerated = 1`, Upgrade_25) — a deactivated internal code is a permanent reservation and is never reissued |
 
 ### Domain uniqueness
 
 `UQ_Batches_Product_Batch` (ProductId + batch number), `UQ_Users_Username`,
 `UQ_Roles_Name`, `UQ_Shifts_Name`, `UQ_EmployeeShifts_Active`
 (employee, shift, effective-from), `UQ_PayrollRecords_Employee_Period`
-(idempotent payroll generation).
+(idempotent payroll generation), `UQ_ProductUnits_Product_Name` (ProductId + unit
+name, Upgrade_20), `UQ_ProductUnits_Base` (one base unit per product,
+`WHERE IsBase = 1`), `UQ_ProductUnits_Product_UnitId` (candidate key backing the
+composite barcode FK, Upgrade_24), `UQ_ProductBarcodes_Product_Barcode`
+(ProductId + barcode value).
 
 ### Stock-movement idempotency index
 
@@ -141,6 +159,8 @@ screens.
 | `CK_Payments_Amount` | Payment amount strictly positive |
 | `CK_Customers_NonNegativeBalance`, `CK_Suppliers_NonNegativeBalance` | Party balances never go negative |
 | `CK_StockMovements_MovementType` | Six allowed movement types |
+| `CK_ProductUnits_Factor` / `CK_ProductUnits_BaseFactor` | Unit factor strictly positive; the base unit's factor is exactly 1 |
+| `CK_ProductBarcodes_Barcode` / `CK_ProductBarcodes_BarcodeTrim` | Barcode value non-empty and stored trimmed |
 | `CK_StockReservations_Quantity` | Reservation quantity > 0 |
 | `CK_Employees_Status` / `SalaryType`, `CK_PayrollRecords_*`, `CK_CashMovements_Type`, `CK_Shifts_Times`, `CK_OfficialHolidays_Duration` | Domain value sets and ranges |
 | `UQ_StockCounts_OpenProduct`, `UX_POSSessions_OneOpenPerUser` (above) | Also act as business rules, not just indexes |
@@ -149,7 +169,11 @@ screens.
 
 - Per-operation transactions in services (Serializable where read-check-write races
   matter). See [SYSTEM_ARCHITECTURE.md §7](../architecture/SYSTEM_ARCHITECTURE.md#7-transaction-handling-and-concurrency).
-- `sp_getapplock` named locks for stock-count open/post.
+- `sp_getapplock` named locks for stock-count open/post
+  (`StockCountSession`/`StockCountPost`) and internal-barcode allocation
+  (`InternalBarcodeAllocation`, Exclusive, transaction-owned, Upgrade_25 — the
+  occupancy probe + insert for a candidate code are serialized across parallel
+  terminals so two cashiers can never win the same generated code).
 - CAS-style conditional UPDATEs for state transitions (invoice status claims, fiscal
   close, conditional batch decrement `AND BatchQuantity >= @qty`).
 - Atomic raw-SQL increments for quantities and balances.
@@ -171,6 +195,13 @@ line's adjustment commits in its own transaction, and the
 | `Upgrade_13_StockCountPostedMovementId.sql` | `StockCounts.PostedMovementId` + `IX_StockMovements_ManualAdjustmentSource` |
 | `Upgrade_16_DefaultCreditLimit.sql` | One-time customer credit-limit backfill: `Customers.CreditLimit` 0/NULL → 1000, non-zero limits preserved; guarded by a `CreditLimitMigrationV1` marker row in `Settings` (also runs at startup via `EnsureSchemaUpgradesAsync`) |
 | `Upgrade_18_CreditApprovalGrantPolicy.sql` | Strict grant policy on `CreditApprovals`: `CK_CreditApprovals_GrantPolicy` requires every `granted` row to represent a real overrun of a **positive** limit (`CreditLimit > 0`, `NewCreditAmount > 0`, `ProjectedOutstanding = CurrentOutstanding + NewCreditAmount`, `ProjectedOutstanding > CreditLimit`, `ExcessAmount = ProjectedOutstanding − CreditLimit`). Status-conditional: historical `consumed`/`burned` audit rows are never rewritten; legacy violating `granted` rows transition to `burned` with a `SystemLogs` audit record. Concurrency-safe: burn + audit + constraint creation run in ONE transaction serialized across parallel app instances by an `sp_getapplock` named lock (`Upgrade18GrantPolicy`, Exclusive, transaction-owned) with the constraint-existence re-check taken after the lock; a lock timeout skips gracefully (non-fatal for startup — the next startup reapplies) (also runs at startup via `EnsureSchemaUpgradesAsync`) |
+| `Upgrade_19_AnnualInvoiceNumbering.sql` | Annual invoice numbering per invoice type |
+| `Upgrade_20_ProductUnits.sql` | `ProductUnits` (multi-unit of measure): one base row per product + alternative units with `FactorToBase` |
+| `Upgrade_21_TransactionUnitSnapshots.sql` | Text unit snapshots on invoice/purchase/count lines (`UnitName`, `UnitFactorToBase`, `EnteredQuantity`) — history freezes the unit text it was recorded with |
+| `Upgrade_22_QuantityColumnsDecimal.sql` | Quantity columns INT → DECIMAL(18,6) (fractional quantities); fatal for startup on failure |
+| `Upgrade_23_ProductBarcodes.sql` | `ProductBarcodes` table (multiple barcodes per product, each bound to a product unit) + legacy `Products.Barcode` migration; collision preflight aborts loudly naming the conflicting values, one transaction rolls back completely on failure, and a failed migration refuses startup (`Program.cs` boot gate) |
+| `Upgrade_24_BarcodeUnitIntegrity.sql` | Composite foreign key `FK_ProductBarcodes_Product_Unit (ProductId, ProductUnitId)` → candidate key `UQ_ProductUnits_Product_UnitId` on `ProductUnits`: a barcode can only point at a unit of its own product (the two FKs were independent before). No cascade — barcode history is never deleted through units |
+| `Upgrade_25_InternalBarcodePolicy.sql` | Internal barcode generation policy: `ProductBarcodes.IsGenerated` (permanent-reservation flag) + filtered unique index `UQ_ProductBarcodes_Barcode_Generated (Barcode) WHERE IsGenerated = 1` (ignores `IsActive` — a deactivated internal code is never reissued) + non-unique `IX_ProductBarcodes_Barcode` (occupancy lookups seek, not scan). Legacy `S + 11 digits` (12-char) rows are backfilled as generated; a preflight aborts loudly naming any duplicate legacy S-pairs (the old generator only blocked *active* duplicates) instead of failing mid-migration on a duplicate key (also runs at startup via the product-barcode ensure block) |
 
 The application also applies idempotent schema upgrades at startup
 (`EnsureSchemaUpgradesAsync`, `EnsureReservationSchemaAsync`,

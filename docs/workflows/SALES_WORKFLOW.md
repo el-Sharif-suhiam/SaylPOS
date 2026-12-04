@@ -27,6 +27,13 @@ and their completion/cancellation. Returns are covered in
 Scan or select products, optionally pick a customer, apply a discount, take payment
 (mixed cash/card allowed), confirm.
 
+**Unit pricing (derived):** a scanned barcode resolves through `ProductBarcodes` to a
+product unit; the line price is always derived from the product's base price
+(`BasePrice × FactorToBase`, rounded to two decimals) — the same math the checkout
+bills with and the invoice prints (`ItemPrice` is stored per base-unit quantity).
+There is no stored per-unit price to disagree with: alternative-unit prices are never
+entered manually.
+
 ### Service operation — `clsCheckoutService.ProcessCheckoutAsync(DtoCheckoutRequest, suspend: false)`
 
 Validation and authorization:

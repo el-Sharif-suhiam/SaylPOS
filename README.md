@@ -52,7 +52,7 @@ merchant's machine:
 | Database | SQL Server (Express named instance in production installs; LocalDB for tests) |
 | Password hashing | BCrypt.Net-Next 4.2.0 |
 | PDF / Excel / Charts | QuestPDF 2026.8.0, ClosedXML 0.104.2, LiveChartsCore.SkiaSharpView.WinForms 2.0.5 |
-| Testing | xUnit 2.9.2 with real-database integration tests on LocalDB |
+| Testing | xUnit 2.9.2 with 760 real-database integration tests on LocalDB (schema, concurrency, permissions, barcode/units, printing, checkout) |
 | Licensing | Custom offline RSA-2048 library (`PosLicensing`) |
 | Installer | Inno Setup (`installer/setup.iss`) |
 
@@ -81,7 +81,7 @@ flows, and the database schema — lives in the [documentation](#documentation).
 |---|---|
 | POS (`PosForm`) | Cashier sales, suspend/resume, drawer sessions, receipt printing |
 | Dashboard | KPIs, inventory valuation, low-stock and expiring-batch indicators |
-| Products | Catalog, barcodes, batches, net-available quantity |
+| Products | Catalog, multiple barcodes per unit, alternative units of measure, batches, net-available quantity |
 | Inventory | Receive, adjust, batch transfer, physical stock counts |
 | Customers / Suppliers | Party records, balances, credit limits, collections/payments |
 | Invoices | Sales and purchase invoice browsing, details, printing |
@@ -94,7 +94,7 @@ flows, and the database schema — lives in the [documentation](#documentation).
 
 ## Database overview
 
-`SaylDB` contains 24 tables — no stored procedures, functions, triggers, or views.
+`SaylDB` contains 28 tables — no stored procedures, functions, triggers, or views.
 Concurrency-critical rules are enforced twice: in the service layer (transactions,
 `sp_getapplock` named locks, CAS-style conditional updates) and by the database itself
 (filtered unique indexes and CHECK constraints). Highlights:
@@ -105,6 +105,12 @@ Concurrency-critical rules are enforced twice: in the service layer (transaction
 - `Invoices` is a unified header for sales, purchases and returns; returns are stored
   with negative amounts and an `OriginalInvoiceId` link.
 - `Payments` is the single cash ledger, attributed to a drawer session for Z reports.
+- `ProductUnits` defines alternative units per product (e.g. carton of 24) with
+  `FactorToBase` conversion factors; `ProductBarcodes` binds several barcodes to
+  those units. Alternative-unit prices are always derived from the product's base
+  price (base × factor) — the same math the checkout bills with — and internal
+  `S…` barcodes are generated under a 4→8-digit escalating policy with a database
+  allocation lock so two terminals can never win the same code.
 
 See [docs/database/DATABASE_OVERVIEW.md](docs/database/DATABASE_OVERVIEW.md),
 [docs/database/ENTITY_RELATIONSHIPS.md](docs/database/ENTITY_RELATIONSHIPS.md) and
@@ -169,13 +175,22 @@ All scripts live in the repository root and run with `sqlcmd`, for example:
 | `Upgrade_16_DefaultCreditLimit.sql` | Older databases: one-time customer credit-limit backfill (`CreditLimit` 0/NULL → 1000), guarded by a `CreditLimitMigrationV1` marker in `Settings` — also applied automatically at startup. |
 | `Upgrade_17_CreditApprovals.sql` | Older databases: `CreditApprovals` table (manager approval for over-limit credit sales) — also applied automatically at startup. |
 | `Upgrade_18_CreditApprovalGrantPolicy.sql` | Older databases: strict grant policy for credit approvals — CHECK constraint that a granted approval must represent a real overrun of a **positive** limit (zero-limit prohibitions are never approvable); legacy violating `granted` rows transition to `burned` with audit records, no history deleted — also applied automatically at startup. |
+| `Upgrade_19_AnnualInvoiceNumbering.sql` | Older databases: annual per-type invoice numbering (`InvoiceNumberCounters`). |
+| `Upgrade_20_ProductUnits.sql` | Older databases: `ProductUnits` table (multi-unit of measure). |
+| `Upgrade_21_TransactionUnitSnapshots.sql` | Older databases: unit snapshot columns on invoice/purchase/count lines. |
+| `Upgrade_22_QuantityColumnsDecimal.sql` | Older databases: quantity columns INT → DECIMAL(18,6). |
+| `Upgrade_23_ProductBarcodes.sql` | Older databases: `ProductBarcodes` table plus legacy `Products.Barcode` migration. |
+| `Upgrade_24_BarcodeUnitIntegrity.sql` | Older databases: composite FK so a barcode can only point at a unit of its own product. |
+| `Upgrade_25_InternalBarcodePolicy.sql` | Older databases: internal-barcode generation policy (`IsGenerated` permanent reservations + filtered unique generated-code index). |
 
 In addition, the application applies idempotent schema upgrades automatically at
 startup (`EnsureSchemaUpgradesAsync`, `EnsureReservationSchemaAsync`,
-`EnsureCountSchemaAsync`), so a database created by an older `SaylDB.sql` is brought
+`EnsureCountSchemaAsync`, and the product-barcode/unit ensure blocks), so a database
+created by an older `SaylDB.sql` is brought
 forward on first launch — these cover `Upgrade_10` through `Upgrade_14` plus the
-`Upgrade_16` credit-limit backfill, the `Upgrade_17` credit-approvals table, and
-the `Upgrade_18` credit-approval grant-policy constraint
+`Upgrade_16` credit-limit backfill, the `Upgrade_17` credit-approvals table, the
+`Upgrade_18` credit-approval grant-policy constraint, and the
+`Upgrade_23`/`Upgrade_24`/`Upgrade_25` barcode tables and policy
 (`Upgrade_14_SystemLogsUserIdNullable.sql` has no manual step). On a database with
 zero active users, the app creates the default `admin` account and forces a password
 change at first sign-in.
