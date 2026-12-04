@@ -826,4 +826,126 @@ VALUES ({p2}, {base2}, N'4444000000011', 1)"));
             Assert.Equal(code, row.Barcode);
         }
     }
+
+    // ═══ pb-v) المرحلة 6: لا باركود نشط فوق وحدة معطَّلة — الإضافة مرفوضة
+    // برسالة الوحدة المعطَّلة نفسها وصفر صفوف جديدة ═══
+
+    [Fact]
+    public async Task AddBarcode_OnInactiveUnit_Refused_NoRowCreated()
+    {
+        var seed = await SeedAsync($"pb-v-{Guid.NewGuid():N}"[..12]);
+        int altUnit = await AddAltUnitAsync(seed, "علبة-pb-v", 6m);
+        int before = await ProductBarcodeRowCountAsync(seed.ProductId);
+
+        await using (var db = _fx.CreateContext())
+        {
+            var deact = await new clsProductService(db).DeactivateProductUnitAsync(altUnit, seed.UserId);
+            Assert.True(deact.IsSuccess, deact.Message);
+        }
+
+        var r = await AddBarcodeAsync(seed.ProductId, altUnit, $"pbv{Guid.NewGuid():N}"[..12], seed.UserId);
+        Assert.False(r.IsSuccess);
+        Assert.Equal("وحدة الباركود معطَّلة.", r.Message);
+        Assert.Equal(before, await ProductBarcodeRowCountAsync(seed.ProductId)); // صفر صفوف جديدة
+    }
+
+    // ═══ pb-w) المرحلة 6 — دورة الحياة الكاملة: تعطيل وحدة فوق صف نشط →
+    // الواجهة ترى UnitIsActive=false والحل يرفض والتعطيل يبقى مسموحًا
+    // وإعادة التنشيط فوق وحدة ميتة مرفوضة وإحياء الوحدة يفتح التنشيط ═══
+
+    [Fact]
+    public async Task InactiveUnit_FullLifecycle_GateAtEveryPath()
+    {
+        var seed = await SeedAsync($"pb-w-{Guid.NewGuid():N}"[..12]);
+        // وحدة بديلة (الأساس لا يُعطَّل — حماية المرآة القانونية) يوضع عليها
+        // الباركود حيًّا ثم تُعطَّل فوقه — الصف يبقى نشطًا فوق وحدة ميتة
+        int altUnit = await AddAltUnitAsync(seed, "علبة-pb-w", 6m);
+        string code = $"pbw{Guid.NewGuid():N}"[..12];
+
+        var add = await AddBarcodeAsync(seed.ProductId, altUnit, code, seed.UserId);
+        Assert.True(add.IsSuccess, add.Message);
+        int pbId = add.Data!;
+
+        // 1) تعطيل الوحدة (الصف يبقى نشطًا — لقطات تاريخية بلا مساس)
+        await using (var db = _fx.CreateContext())
+        {
+            var deact = await new clsProductService(db).DeactivateProductUnitAsync(altUnit, seed.UserId);
+            Assert.True(deact.IsSuccess, deact.Message);
+        }
+
+        // 2) الواجهة ترى الصف نشطًا فوق وحدة معطَّلة (UnitIsActive=false)
+        await using (var db = _fx.CreateContext())
+        {
+            var listed = await new clsProductService(db).GetProductBarcodesAsync(seed.ProductId);
+            Assert.True(listed.IsSuccess);
+            var row = Assert.Single(listed.Data!, b => b.ProductBarcodeId == pbId);
+            Assert.True(row.IsActive);
+            Assert.False(row.UnitIsActive);
+        }
+
+        // 3) الحل يرفض برسالة الوحدة المعطَّلة (البوابة الحلّية القائمة)
+        var res = await ResolveAsync(code);
+        Assert.False(res.IsSuccess);
+        Assert.Equal("وحدة الباركود معطَّلة.", res.Message);
+
+        // 4) تعطيل الصف نفسه يبقى مسموحًا (الواجهة تنظّف حالتها)
+        await using (var db = _fx.CreateContext())
+        {
+            var deact = await new clsProductService(db).SetProductBarcodeActiveAsync(pbId, false, seed.UserId);
+            Assert.True(deact.IsSuccess, deact.Message);
+        }
+
+        // 5) إعادة التنشيط فوق وحدة ميتة → مرفوضة برسالة الوحدة المعطَّلة
+        await using (var db = _fx.CreateContext())
+        {
+            var re = await new clsProductService(db).SetProductBarcodeActiveAsync(pbId, true, seed.UserId);
+            Assert.False(re.IsSuccess);
+            Assert.Equal("وحدة الباركود معطَّلة.", re.Message);
+        }
+
+        // 6) إحياء الوحدة مباشرة (لا مسار خدمة لإحياء الوحدات — تعطيلها فقط)
+        await using (var db = _fx.CreateContext())
+        {
+            var unit = await db.ProductUnits.SingleAsync(u => u.ProductUnitId == altUnit);
+            unit.IsActive = true;
+            await db.SaveChangesAsync();
+        }
+
+        // 7) التنشيط الآن ينجح — الدورة كاملة مغلقة
+        await using (var db = _fx.CreateContext())
+        {
+            var re = await new clsProductService(db).SetProductBarcodeActiveAsync(pbId, true, seed.UserId);
+            Assert.True(re.IsSuccess, re.Message);
+        }
+
+        // 8) والمرآة بقاعدتها: أدنى صف نشط عاد ليُظهر الرمز
+        Assert.Equal(code, await MirrorAsync(seed.ProductId));
+    }
+
+    // ═══ pb-x) المرحلة 6 — المرآة لا تتأثر بتعطيل وحدة: الصف نشط يبقى
+    // نشطًا فتبقى المرآة تُظهره (حالة الوحدة بوابة حلّ منفصلة لا تلمس الصف) ═══
+
+    [Fact]
+    public async Task UnitDeactivation_LeavesMirrorUntouched()
+    {
+        var seed = await SeedAsync($"pb-x-{Guid.NewGuid():N}"[..12]);
+        // وحدة بديلة (الأساس لا يُعطَّل — حماية المرآة القانونية)
+        int altUnit = await AddAltUnitAsync(seed, "علبة-pb-x", 6m);
+        string code = $"pbx{Guid.NewGuid():N}"[..12];
+
+        var add = await AddBarcodeAsync(seed.ProductId, altUnit, code, seed.UserId);
+        Assert.True(add.IsSuccess, add.Message);
+        Assert.Equal(code, await MirrorAsync(seed.ProductId));
+
+        await using (var db = _fx.CreateContext())
+        {
+            var deact = await new clsProductService(db).DeactivateProductUnitAsync(altUnit, seed.UserId);
+            Assert.True(deact.IsSuccess, deact.Message);
+        }
+
+        // المرآة كما هي (الصف نشط) — وحالة الوحدة ترفض الحلّ على حدة
+        Assert.Equal(code, await MirrorAsync(seed.ProductId));
+        var res = await ResolveAsync(code);
+        Assert.Equal("وحدة الباركود معطَّلة.", res.Message);
+    }
 }

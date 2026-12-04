@@ -254,17 +254,26 @@ namespace Sayl.UI.Forms
 
         /// <summary>تعبئة الشبكة + تلوين الحالة بحلقة على التحميل (نمط
         /// StockCountForm.RefreshGrid — تلوين خلايا الفرق بنفس الأسلوب):
-        /// نشط = «نشط» بلون Success، معطَّل = «معطَّل» رمادي TextMuted.</summary>
+        /// نشط = «نشط» بلون Success، معطَّل = «معطَّل» رمادي TextMuted.
+        /// المرحلة 6: صف نشط فوق وحدة معطَّلة = «الوحدة معطَّلة» بلون تحذيري —
+        /// «نشط» المجرّد كان كذبًا: المسح يرفض هذا الصف برسالة الوحدة المعطَّلة.</summary>
         private void RefreshGrid()
         {
             _gridBarcodes.Rows.Clear();
             foreach (var b in _barcodes)
             {
-                int row = _gridBarcodes.Rows.Add(b.Barcode, b.UnitName, AppLang.T(b.IsActive ? "Products.Barcodes.StatusActive" : "Products.Barcodes.StatusInactive"));
+                // الحالة المعروضة: معطَّل (الصف) / الوحدة معطَّلة (صف نشط فوق
+                // وحدة ميتة) / نشط — الثلاثي يطابق ما يقبله الحلّ فعلًا
+                string statusKey = !b.IsActive ? "Products.Barcodes.StatusInactive"
+                    : !b.UnitIsActive ? "Products.Barcodes.UnitInactiveStatus"
+                    : "Products.Barcodes.StatusActive";
+                int row = _gridBarcodes.Rows.Add(b.Barcode, b.UnitName, AppLang.T(statusKey));
                 _gridBarcodes.Rows[row].Tag = b; // الإجراءات تحلّ الصف بالكامل — بلا تحليل أعمدة
 
                 var cell = _gridBarcodes.Rows[row].Cells["colStatus"];
-                cell.Style.ForeColor = b.IsActive ? AppTheme.Success : AppTheme.TextMuted;
+                cell.Style.ForeColor = !b.IsActive ? AppTheme.TextMuted
+                    : !b.UnitIsActive ? AppTheme.Warning
+                    : AppTheme.Success;
             }
 
             // حالة فارغة بسيطة: التلميح الفرعي يبقى ظاهرًا دائمًا (بلا رسوم خاصة)

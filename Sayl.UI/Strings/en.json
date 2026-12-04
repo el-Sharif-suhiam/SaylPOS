@@ -634,6 +634,7 @@
   "Products.Barcodes.ColUnit": "Unit",
   "Products.Barcodes.ColStatus": "Status",
   "Products.Barcodes.StatusActive": "Active",
+  "Products.Barcodes.UnitInactiveStatus": "Unit inactive",
   "Products.Barcodes.StatusInactive": "Inactive",
   "Products.Barcodes.Add": "Add barcode",
   "Products.Barcodes.Deactivate": "Deactivate",

@@ -25,5 +25,10 @@ namespace Common.DTOs
         public bool UnitIsBase { get; set; }
 
         public decimal UnitFactorToBase { get; set; }
+
+        /// <summary>المرحلة 6: هل الوحدة المحلَّمة حيّة؟ صف نشط فوق وحدة
+        /// معطَّلة يعرضه الUI بـ«الوحدة معطَّلة» بدل «نشط» المضلِّل — والمسح
+        /// يرفضه برسالة الوحدة المعطَّلة في كل الأحوال.</summary>
+        public bool UnitIsActive { get; set; }
     }
 }

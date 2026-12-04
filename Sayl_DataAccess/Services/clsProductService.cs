@@ -889,7 +889,11 @@ END";
                         IsActive = b.IsActive,
                         UnitName = u.Name,
                         UnitIsBase = u.IsBase,
-                        UnitFactorToBase = u.FactorToBase
+                        UnitFactorToBase = u.FactorToBase,
+                        // المرحلة 6: حالة الوحدة المحلَّمة تُرفع مع الصف — الواجهة
+                        // تعرض «الوحدة معطَّلة» على الصف النشط فوق وحدة ميتة بدل
+                        // «نشط» المضلِّل (حالة الصف وحالة وحدته شيئان منفصلان)
+                        UnitIsActive = u.IsActive
                     })
                 .ToListAsync();
 
@@ -967,6 +971,15 @@ END";
                 .AnyAsync(u => u.ProductUnitId == productUnitId && u.ProductId == productId);
             if (!unitBelongs)
                 return Result<int>.Fail("الوحدة لا تنتمي لهذا المنتج.");
+
+            // المرحلة 6: لا باركود نشط فوق وحدة معطَّلة — صفٌّ يولد نشطًا على
+            // وحدة ميتة يعرضه الUI «نشطًا» والمسح يرفضه برسالة الوحدة المعطَّلة
+            // فكذبٌ في العرض بلا نفع. رسالة نفس بوابة التوليد والحلّ والتنشيط.
+            bool unitActive = await _dbContext.ProductUnits
+                .AsNoTracking()
+                .AnyAsync(u => u.ProductUnitId == productUnitId && u.IsActive);
+            if (!unitActive)
+                return Result<int>.Fail("وحدة الباركود معطَّلة.");
 
             // التكرار: صف نشط بالرمز على أي منتج يمنع، وصف بالرمز على نفس
             // المنتج (نشط أو معطَّل) يمنع — أما الصفوف المعطَّلة على منتجات
@@ -1144,6 +1157,16 @@ END";
 
             if (isActive)
             {
+                // المرحلة 6: تنشيط باركود فوق وحدة معطَّلة مرفوض — صف نشط فوق
+                // وحدة ميتة لا يحلّ إليه المسح أصلًا (بوابة الوحدة عند الحلّ)
+                // فإحياؤه كذبٌ في العرض؛ يُرفض برسالة الوحدة المعطَّلة نفسها
+                // التي يرفض بها الحلّ والتوليد. التعطيل يبقى مسموحًا دائمًا.
+                bool unitActive = await _dbContext.ProductUnits
+                    .AsNoTracking()
+                    .AnyAsync(u => u.ProductUnitId == row.ProductUnitId && u.IsActive);
+                if (!unitActive)
+                    return Result.Fail("وحدة الباركود معطَّلة.");
+
                 // فحص التكرار نفسه: صف نشط بالرمز على أي منتج، أو أي صف آخر
                 // لنفس المنتج (المركّب الفريد) — الصفوف المعطَّلة على منتجات
                 // أخرى معفاة (سماحها مصدَّق به من الفهرس المُرشَّح في المحرك)

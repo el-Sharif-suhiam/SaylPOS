@@ -633,6 +633,7 @@
   "Products.Barcodes.ColUnit": "الوحدة",
   "Products.Barcodes.ColStatus": "الحالة",
   "Products.Barcodes.StatusActive": "نشط",
+  "Products.Barcodes.UnitInactiveStatus": "الوحدة معطَّلة",
   "Products.Barcodes.StatusInactive": "معطَّل",
   "Products.Barcodes.Add": "إضافة باركود",
   "Products.Barcodes.Deactivate": "تعطيل",
