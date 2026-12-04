@@ -1,5 +1,6 @@
 using System.Text;
 using Common.DTOs;
+using Sayl.Core.Services;
 
 namespace Sayl.UI.Infrastructure
 {
@@ -43,6 +44,12 @@ namespace Sayl.UI.Infrastructure
             if (string.IsNullOrWhiteSpace(barcode))
                 return (false, AppLang.T("Label.Msg.NoBarcode"));
             if (copies < 1) copies = 1;
+
+            // المرحلة 5: بوابة قبل الإرسال — محرف خارج ASCII المطبوع على
+            // ESC/POS يصمت رمز '?' (رمز مطبوع لا يطابق ما في القاعدة) —
+            // الرفض هنا صريح برسالة واضحة بدل طباعة رمز مكسور بصمت
+            if (!clsBarcodeCharset.IsValidPrintableAscii(barcode.Trim()))
+                return (false, AppLang.T("Label.Msg.InvalidChars"));
 
             return await Task.Run(() =>
             {
@@ -123,10 +130,17 @@ namespace Sayl.UI.Infrastructure
                 }
             }
 
+            // المرحلة 5: بيانات الرمز حرفية ما لم تحوِ محرف ZPL خاص (^ ~ _) —
+            // وحين تحويها: ‎^FH_‎ يُفعَّل على الحقل والخاص يُهرَب سداسيًا فيبقى
+            // الرمز بيانات صحيحة في Code128 ولا يُحقن أمر طابعة في حقل بيانات.
+            // بلا محارف خاصة: الخرج بايتًا بايتًا مطابق للنسخة السابقة
+            string special = clsBarcodeCharset.NeedsZplHexEscape(code)
+                ? "^FH_"
+                : string.Empty;
             zpl += $"^FO{x},{y}" +
                    $"^BY2,2.5,{barHeight}" +
                    $"^BCN,{barHeight},Y,N,N" +
-                   $"^FD{code}^FS" +
+                   $"{special}^FD{clsBarcodeCharset.EscapeZplFieldData(code)}^FS" +
                    $"^PQ{copies},0,0,N" +
                    $"^XZ";
 
@@ -209,8 +223,11 @@ namespace Sayl.UI.Infrastructure
                 }
                 else
                 {
-                    // CODE128 (م=73): "{B" + كود ثم NUL — أي أرقام/رموز مخصصة
-                    byte[] data = Encoding.ASCII.GetBytes("{B" + code + "\0");
+                    // CODE128 (م=73): "{B" + كود ثم NUL — أي أرقام/رموز مخصصة.
+                    // المرحلة 5: '{' الحرفي يُهرَّب (‎{{‎) كي لا يفسد تبديل
+                    // المجموعة B — والطول يُحسب على الصورة المهرَّبة
+                    string escaped = clsBarcodeCharset.EscapeEscPosCode(code);
+                    byte[] data = Encoding.ASCII.GetBytes("{B" + escaped + "\0");
                     b.AddRange([(byte)0x1D, (byte)0x6B, 0x73, (byte)data.Length]);
                     b.AddRange(data);
                 }

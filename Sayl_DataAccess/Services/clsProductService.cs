@@ -950,6 +950,12 @@ END";
             if (code.Length > 50)
                 return Result<int>.Fail("الباركود أطول من الحد المسموح (50).");
 
+            // المرحلة 5: بوابة المحارف عند الحفظ — ما يُحفظ هو ما يُطبع ويُمسح،
+            // ومحرف تحكم أو غير ASCII يتسرب إلى الطباعة فحقن أوامر طابعة
+            // أو رمز لا يقرؤه ماسح Code128. المسار الحلّي متسامح عمدًا.
+            if (!clsBarcodeCharset.IsValidPrintableAscii(code))
+                return Result<int>.Fail("الباركود يحتوي محارف غير مدعومة — " + clsBarcodeCharset.RequirementDescription);
+
             bool productExists = await _dbContext.Products
                 .AsNoTracking()
                 .AnyAsync(p => p.ProductId == productId);
@@ -1339,6 +1345,12 @@ GROUP BY LEN(Barcode)";
                             .AnyAsync(b => b.Barcode == code);
                         if (occupied)
                             continue;
+
+                        // شبكة أمان: مرشَّح السياسة أرقام 4–8 خانات = ASCII
+                        // مطبوع بحكم البناء — الصرمة هنا تُفشل بصوت عالٍ إن
+                        // انحرفت السياسة يومًا (لا إدراج صامت برمز غير مقروء)
+                        if (!clsBarcodeCharset.IsValidPrintableAscii(code))
+                            return Result<int>.Fail("الباركود يحتوي محارف غير مدعومة — " + clsBarcodeCharset.RequirementDescription);
 
                         var row = new ProductBarcode
                         {
@@ -1818,6 +1830,11 @@ GROUP BY LEN(Barcode)";
                 if (newBarcode.Length > 50)
                     return Result<int>.Fail("الباركود أطول من الحد المسموح (50).");
 
+                // المرحلة 5: بوابة المحارف — نفس قاعدة إضافة باركود (الحفظ يحرس
+                // ما يُطبع ويُمسح؛ المسار الحلّي متسامح عمدًا لرموز موجودة)
+                if (!clsBarcodeCharset.IsValidPrintableAscii(newBarcode))
+                    return Result<int>.Fail("الباركود يحتوي محارف غير مدعومة — " + clsBarcodeCharset.RequirementDescription);
+
                 bool barcodeExists = await _dbContext.ProductBarcodes
                     .AnyAsync(b => b.Barcode == newBarcode);
                 if (barcodeExists)
@@ -1951,6 +1968,11 @@ GROUP BY LEN(Barcode)";
             {
                 if (updateBarcode.Length > 50)
                     return Result.Fail("الباركود أطول من الحد المسموح (50).");
+
+                // المرحلة 5: بوابة المحارف — نفس قاعدة الإضافة (الحفظ يحرس
+                // ما يُطبع ويُمسح؛ المسار الحلّي متسامح عمدًا لرموز موجودة)
+                if (!clsBarcodeCharset.IsValidPrintableAscii(updateBarcode))
+                    return Result.Fail("الباركود يحتوي محارف غير مدعومة — " + clsBarcodeCharset.RequirementDescription);
 
                 bool barcodeExists = await _dbContext.ProductBarcodes
                     .AsNoTracking()

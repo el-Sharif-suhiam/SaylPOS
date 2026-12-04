@@ -189,6 +189,7 @@
   "Label.Msg.PrintError": "Print failed: {0}",
   "Label.Msg.PickProduct": "Pick a product from the list.",
   "Label.Msg.NoBarcode": "Product '{0}' has no barcode — enter the barcode from the Products screen first.",
+  "Label.Msg.InvalidChars": "The barcode contains characters the printer does not support — printable ASCII (32–126) only.",
   "Label.Msg.NoPrinter": "No label printer selected or installed.",
   "Pos.Clear.Title": "Clear Cart",
   "Pos.Clear.Confirm": "Remove all items from the invoice?",
