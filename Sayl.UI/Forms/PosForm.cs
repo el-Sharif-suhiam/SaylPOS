@@ -1448,7 +1448,9 @@ namespace Sayl.UI.Forms
         // وإضافة شاشة ثانية من جهاز آخر تنعكس فورًا على السقف. القواعد:
         //  1) منتج مخزّن بلا متاح (0) → يمنع الإضافة أصلًا — لا يبيع
         //     الكاشير ما لا يملك منه شيئًا.
-        //  2) وصل الكمية إلى السقف → تمنع الزيادة (رسالة CannotExceed).
+        //  2) وصل الكمية إلى السقف → تمنع الزيادة (رسالة CannotExceed) —
+        //     السقف على «السلة كاملةً» (كل سطور المنتج بكل وحداتها عبر
+        //     clsPosStockGuard) لا على السطر المضاف وحده.
         //  3) الحد الأدنى 1 ثابت — محرر السطر (CellEndEdit) لا يسمح
         //     بالصفر أو السالب، وزر «−» يتوقف عند 1.
         private async Task AddToCartAsync(DtoProduct product, DtoBarcodeResolution? scannedUnit = null)
@@ -1508,6 +1510,16 @@ namespace Sayl.UI.Forms
                 return;
             }
 
+            // ══ سقف السلة كاملةً: إجمالي أساس كل سطور هذا المنتج في السلة ══
+            // يُحسب مرة واحدة هنا ويمرّ لمسارات الإضافة الأربعة كلها (أساس/
+            // بديل × دمج/سطر جديد) عبر clsPosStockGuard — الفحص يرى السلة
+            // لا السطر: كرتون (24 أساسًا) فوق حبات جاهزة في السلة يجب أن
+            // يُجمع فوقها وإلا بيعنا ما لا يملكه المخزن. altMatch/match
+            // وأسطر الوحدات الأخرى داخل cartBaseTotal كلها بلا استثناء.
+            decimal cartBaseTotal = _cart
+                .Where(i => i.ProductId == product.ProductId)
+                .Sum(i => i.BaseQuantity);
+
             // ══ M3: مسح باركود وحدة بديلة — قطعة واحدة من الحزمة الممسوحة ══
             // المسح يعني «وحدة واحدة مما يحمله الرمز»: باركود كرتون = 1 كرتون
             // (لا 12 حبة) — القاعدة الصلبة للمرحلة 8. نفس المنتج + نفس الوحدة
@@ -1546,9 +1558,15 @@ namespace Sayl.UI.Forms
 
                 if (altMatch != null)
                 {
-                    // سقف المخزون بالأساس: ما على السطر بالأساس + معامل
-                    // الوحدة الممسوحة — نفس شكل سقف مسار الأساس أدناه
-                    if (stock > 0 && altMatch.BaseQuantity + scannedDef.FactorToBase > stock)
+                    // 📖 سقف السلة كاملةً (clsPosStockGuard): المضاف بالأساس =
+                    // ToBaseQuantity(1 × معامل الوحدة الممسوحة) — والمقارنة ضد
+                    // cartBaseTotal الذي يشمل altMatch وسطور المنتج الأخرى
+                    // (أساس ووحدات بديلة) لا هذا السطر وحده؛ فحص السطر فقط
+                    // كان يسمح بالتجاوز عبر مزج الوحدات في السلة.
+                    if (clsPosStockGuard.ExceedsAvailableStock(
+                            cartBaseTotal,
+                            clsPosStockGuard.ToBaseQuantity(1m, scannedDef.FactorToBase),
+                            stock))
                     {
                         ShowStockWarn(AppLang.T("Pos.Warn.CannotExceed", product.Name, stock.ToString("0.###")));
                         return;
@@ -1556,6 +1574,18 @@ namespace Sayl.UI.Forms
                     altMatch.Quantity += 1m;
                 }
                 else
+                {
+                    // 📖 أول مسح لوحدة بديلة كان يُضاف بلا فحص مخزون إطلاقًا
+                    // (فقط فحص stock == 0 قبل المسارات): كرتون بمعامل 24 فوق
+                    // 10 حبات متاحة كان يدخل السلة ويباع — نفس سقف السلة
+                    // كاملةً يمنعه قبل السطر الجديد.
+                    decimal addedBase = clsPosStockGuard.ToBaseQuantity(1m, scannedDef.FactorToBase);
+                    if (clsPosStockGuard.ExceedsAvailableStock(cartBaseTotal, addedBase, stock))
+                    {
+                        ShowStockWarn(AppLang.T("Pos.Warn.CannotExceed", product.Name, stock.ToString("0.###")));
+                        return;
+                    }
+
                     _cart.Add(new CartItem
                     {
                         ProductId = product.ProductId,
@@ -1569,6 +1599,7 @@ namespace Sayl.UI.Forms
                         UnitFactor = scannedDef.FactorToBase,
                         Units = units
                     });
+                }
 
                 RefreshCart();
                 return;
@@ -1585,7 +1616,11 @@ namespace Sayl.UI.Forms
 
             if (match != null)
             {
-                if (stock > 0 && match.BaseQuantity + match.UnitFactor > stock)
+                // 📖 سقف السلة كاملةً (clsPosStockGuard): المضاف بالأساس = 1
+                // (وحدة الأساس معاملها 1) والمقارنة ضد cartBaseTotal الذي
+                // يشمل match وسطور المنتج الأخرى — فحص match وحده كان
+                // يتجاهل سطور الوحدات البديلة لنفس المنتج.
+                if (clsPosStockGuard.ExceedsAvailableStock(cartBaseTotal, 1m, stock))
                 {
                     ShowStockWarn(AppLang.T("Pos.Warn.CannotExceed", product.Name, stock.ToString("0.###")));
                     return;
@@ -1593,6 +1628,16 @@ namespace Sayl.UI.Forms
                 match.Quantity += 1m;
             }
             else
+            {
+                // 📖 أول إضافة بوحدة الأساس تُفحص بنفس سقف السلة — مهم
+                // للمخزون الكسري (مثلًا 0.5 متاح): «1» فوقه يجب أن تُمنع
+                // لا أن تمر صامتة لأن السطر جديد ولا يوجد ما يُدمج فيه.
+                if (clsPosStockGuard.ExceedsAvailableStock(cartBaseTotal, 1m, stock))
+                {
+                    ShowStockWarn(AppLang.T("Pos.Warn.CannotExceed", product.Name, stock.ToString("0.###")));
+                    return;
+                }
+
                 _cart.Add(new CartItem
                 {
                     ProductId = product.ProductId,
@@ -1604,6 +1649,7 @@ namespace Sayl.UI.Forms
                     UnitFactor = 1m,
                     Units = units
                 });
+            }
 
             RefreshCart();
         }
