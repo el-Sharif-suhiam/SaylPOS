@@ -82,6 +82,8 @@ public sealed partial class DatabaseFixture : IAsyncLifetime
             ExecuteBatches(LoadUpgrade23Script());
             // سلامة ربط الباركود بوحدة منتجِه: مرشّح مركّب + FK مركّب (Upgrade_24)
             ExecuteBatches(LoadUpgrade24Script());
+            // سياسة التوليد الداخلي 4→8: عمود IsGenerated + فهرس الحجز الدائم (Upgrade_25)
+            ExecuteBatches(LoadUpgrade25Script());
             // بوابة فشل-آمن: الهوية يجب أن تُتحقق قبل أن يلمس أي اختبار البيانات
             VerifyTestDatabaseIdentity();
             return Task.CompletedTask;
@@ -196,6 +198,9 @@ public sealed partial class DatabaseFixture : IAsyncLifetime
 
     private static string LoadUpgrade24Script() =>
         File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_24_BarcodeUnitIntegrity.sql"));
+
+    private static string LoadUpgrade25Script() =>
+        File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_25_InternalBarcodePolicy.sql"));
 
     /// <summary>
     /// إسقاط قاعدة اختبار بالاسم المطلوب — بعد حاجزين إلزاميين:

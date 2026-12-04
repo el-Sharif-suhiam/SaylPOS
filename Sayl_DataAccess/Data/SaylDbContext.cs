@@ -642,8 +642,23 @@ public partial class SaylDbContext : DbContext
                 .IsUnique()
                 .HasFilter("[IsActive] = 1");
 
+            // Upgrade_25: الرمز الداخلي المولَّد محجوز دائمًا — فهرس فريد
+            // مُرشَّح بلا شرط IsActive: المعطَّل محجوز أيضًا فلا يُعاد رمز
+            // داخلي أبدًا (المحرك سلطة التفرّد خلف قفل التخصيص التطبيقي).
+            entity.HasIndex(e => e.Barcode, "UQ_ProductBarcodes_Barcode_Generated")
+                .IsUnique()
+                .HasFilter("[IsGenerated] = 1");
+
+            // Upgrade_25: فهرس البحث — فحص «هل الرمز مشغول؟» في حلقة التخصيص
+            // seek لا scan (لا مسح جدول كامل لكل رمز مولَّد).
+            entity.HasIndex(e => e.Barcode, "IX_ProductBarcodes_Barcode");
+
             entity.Property(e => e.ProductBarcodeId).ValueGeneratedOnAdd();
             entity.Property(e => e.Barcode).HasMaxLength(50);
+
+            // Upgrade_25: افتراضي 0 = رمز بشري المُدخل؛ المولَّد آليًا يوسم 1
+            // عند إدراجه (الإرث يوسم بسكربت Upgrade_25 بنمط S الدقيق).
+            entity.Property(e => e.IsGenerated).HasDefaultValue(false);
             entity.Property(e => e.IsActive).HasDefaultValue(true);
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("(sysutcdatetime())");
 

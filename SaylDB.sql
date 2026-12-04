@@ -293,6 +293,9 @@ CREATE TABLE ProductBarcodes
     Barcode NVARCHAR(50) NOT NULL,           -- نص يحفظ الأصفار البادئة
     IsActive BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsActive DEFAULT (1),
     CreatedAt DATETIME2 CONSTRAINT DF_ProductBarcodes_CreatedAt DEFAULT (SYSUTCDATETIME()),
+    -- Upgrade_25: علم الحجز الدائم للرمز المولَّد آليًا (سياسة 4→8 أرقام) —
+    -- صف الرمز الداخلي لا يُحذف ولا يُعاد رمزه حتى بعد تعطيل الباركود أو منتجه
+    IsGenerated BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsGenerated DEFAULT (0),
 
     CONSTRAINT FK_ProductBarcodes_Product FOREIGN KEY (ProductId) REFERENCES Products(ProductId),
     -- Upgrade_24: المفتاح الأجنبي مركّب (منتج، وحدة) → المرشّح المركّب أعلاه —
@@ -312,6 +315,19 @@ WHERE IsActive = 1;
 GO
 
 CREATE INDEX IX_ProductBarcodes_Product ON ProductBarcodes(ProductId);
+GO
+
+-- Upgrade_25: فهرس فريد مُرشَّح للرموز الداخلية المولَّدة — بلا شرط
+-- IsActive: المعطَّل محجوز أيضًا فلا يتكرر رمز داخلي مطلقًا (المحرك
+-- سلطة التفرّد النهائية خلف قفل التخصيص التطبيقي sp_getapplock).
+CREATE UNIQUE INDEX UQ_ProductBarcodes_Barcode_Generated
+ON dbo.ProductBarcodes(Barcode)
+WHERE IsGenerated = 1;
+GO
+
+-- Upgrade_25: فهرس البحث — فحص «هل الرمز مشغول؟» في حلقة التخصيص
+-- seek لا scan (لا مسح جدول كامل لكل رمز مولَّد).
+CREATE INDEX IX_ProductBarcodes_Barcode ON ProductBarcodes(Barcode);
 GO
 
 -----------------------------------------------------------

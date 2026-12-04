@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Security.Cryptography;
 using Common.DTOs;
 using Common.Results;
 using Common.Utils;
@@ -264,7 +262,71 @@ JOIN dbo.ProductUnits base ON base.ProductId = p.ProductId AND base.IsBase = 1
 WHERE p.Barcode IS NOT NULL
   AND LTRIM(RTRIM(p.Barcode)) <> N''
   AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
-                  WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))";
+                  WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))
+
+/* ═══ Upgrade_25: سياسة التوليد الداخلي 4→8 أرقام (توأم السكربت حرفيًا) ═══
+   العمود IsGenerated (علم الحجز الدائم) + backfill الإرث بنمط S الدقيق
+   (S + 11 خانة رقمية = 12 خانة — لا يُصنَّف رمز مصانع رقمي داخليًا بالخطأ)
+   + الفهرس الفريد
+   المُرشَّح (WHERE IsGenerated = 1 بلا شرط الحالة: المعطَّل محجوز أيضًا)
+   + فهرس البحث (فحص «هل الرمز مشغول؟» في حلقة التخصيص seek لا scan).
+   preflight أزواج الإرث المتطابقة (المولّد القديم كان يمنع تكرار النشط
+   فقط): إجهاض صاخب قبل أي تغيير بدل فشل «مفتاح مكرر» نصف طريق.
+   مقصودًا بعد ترحيل الإرث أعلاه: صفوف S المُرحَّلة طازجًا تدخل الفحص
+   والموسمة والفهرس في نفس الدفعة — لا إرثي غير موسوم يبقى خلفها.
+   كل خطوة بحارس مستوى كائن/عمود مستقل — إعادة التشغيل لا تُكرر شيئًا. */
+IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM sys.columns
+                   WHERE object_id = OBJECT_ID(N'dbo.ProductBarcodes')
+                     AND name = N'IsGenerated')
+    ALTER TABLE dbo.ProductBarcodes
+        ADD IsGenerated BIT NOT NULL
+            CONSTRAINT DF_ProductBarcodes_IsGenerated DEFAULT (0);
+
+IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM sys.indexes
+                   WHERE name = N'UQ_ProductBarcodes_Barcode_Generated'
+                     AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
+BEGIN
+    DECLARE @genConflicts nvarchar(max) = N'';
+    SELECT @genConflicts = @genConflicts
+        + CASE WHEN @genConflicts = N'' THEN N'' ELSE N'; ' END
+        + N'''' + b.Barcode + N''': #' + CAST(b.ProductBarcodeId AS nvarchar(20))
+    FROM dbo.ProductBarcodes b
+    WHERE b.IsGenerated = 0
+      AND LEN(b.Barcode) = 12
+      AND b.Barcode LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+      AND EXISTS (
+          SELECT 1 FROM dbo.ProductBarcodes b2
+          WHERE b2.Barcode = b.Barcode
+            AND b2.ProductBarcodeId <> b.ProductBarcodeId
+            AND b2.ProductBarcodeId > b.ProductBarcodeId -- كل زوج مرة واحدة
+            AND (b2.IsGenerated = 1
+                 OR (LEN(b2.Barcode) = 12
+                     AND b2.Barcode LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]')));
+    IF @genConflicts <> N''
+    BEGIN
+        DECLARE @genMsg nvarchar(2048) =
+            N'Upgrade_25: صفان إرثيان بنفس رمز S الداخلي (واحد منهما معطَّل على الأرجح) — الفهرس الفريد الجديد للرموز الداخلية كان سيفشل بمفتاح مكرر. حسم الصف الصحيح قرار يدوي (لا اختيار صامت): ' + @genConflicts;
+        THROW 51025, @genMsg, 1;
+    END;
+
+    UPDATE dbo.ProductBarcodes
+    SET IsGenerated = 1
+    WHERE IsGenerated = 0
+      AND LEN(Barcode) = 12
+      AND Barcode LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]';
+
+    CREATE UNIQUE INDEX UQ_ProductBarcodes_Barcode_Generated
+        ON dbo.ProductBarcodes(Barcode)
+        WHERE IsGenerated = 1;
+END;
+
+IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM sys.indexes
+                   WHERE name = N'IX_ProductBarcodes_Barcode'
+                     AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
+    CREATE INDEX IX_ProductBarcodes_Barcode ON dbo.ProductBarcodes(Barcode);";
 
         /// <summary>يضمن جدول باركودات المنتج + ترحيل الباركود الإرثي على أي قاعدة — يُنادى عند الإقلاع بعد EnsureProductUnitsSchemaAsync.</summary>
         /// <remarks>الترحيل داخل معاملة صريحة + قفل تطبيقي مسمّى (نمط
@@ -1018,6 +1080,12 @@ END";
             if (row.IsActive)
                 return Result.Fail("عطِّل الباركود قبل حذفه.");
 
+            // Upgrade_25: الرمز المولَّد آليًا لا يُحذف إطلاقًا (حتى المعطَّل) —
+            // حجزه دائم كي لا يعود إلى مساحة التوليد فتُعاد خانته لرمز لاحق
+            // (تعطيله مسموح: يبقى محجوزًا معطَّلًا عبر الفهرس المُرشَّح)
+            if (row.IsGenerated)
+                return Result.Fail("الرمز الداخلي مولَّد آليًا ولا يُحذف — عطِّله فقط؛ حجزه دائم كي لا يُعاد استخدامه.");
+
             await using var transaction = await _dbContext.Database.BeginTransactionAsync();
             try
             {
@@ -1134,34 +1202,30 @@ END";
                 .FirstOrDefaultAsync();
         }
 
-        /// <summary>مولّد الرمز الداخلي: «S» + تاريخ المتجر (yyMMdd) + 5 أرقام
-        /// عشوائية تشفيرية (RandomNumberGenerator لا Random الضعيف). أحرف ASCII
-        /// فقط كي يقرأه أي ماسح عادي (Code128). ليس معرف GS1 رسميًا — رمز متجر
-        /// داخلي، والمساحة «S+أرقام» لا تتصادم مع EAN/UPC (لا حروف في EAN-13).</summary>
-        internal static string GenerateInternalBarcodeCode(DateTime storeToday, Func<string>? digitFactory = null)
-        {
-            // مُصنع الأرقام للحقن في اختبارات التصادم حصرًا — الافتراضي RNG تشفيري.
-            // الثقافة محايدة إلزامًا (مثبَّتة باختبار): على جهاز عربي تُرسم D5 بأرقام
-            // هندية ويصير الرمز غير ASCII فلا يقرأه ماسح Code128، وكذلك «yyMMdd»
-            // بلا تثبيت يخرج هجريًا هنديًا على ar-SA — الرمز معرّف آلة لا نص عرض.
-            string digits = digitFactory != null
-                ? digitFactory()
-                : RandomNumberGenerator.GetInt32(0, 100000).ToString("D5", CultureInfo.InvariantCulture);
-            return $"S{storeToday.ToString("yyMMdd", CultureInfo.InvariantCulture)}{digits}";
-        }
-
-        /// <summary>M4: توليد باركود داخلي (S + تاريخ المتجر + 5 أرقام عشوائية)
-        /// لمنتج على وحدة من وحداته. بوابة الصلاحية والتحقق مطابقان لمسار
-        /// AddProductBarcodeAsync ما عدا بوابة الوحدة المعطَّلة المضافة عمدًا
-        /// (وحدة ميتة لا يُولَّد لها رمز). التوليد يضيف صفًا فقط — لا يكتب فوق
-        /// أي رمز قائم أبدًا ولا يعطِّله ولا يُعيد توجيه مرآته: المرآة تتحدث
-        /// بقاعدتها العادية (أدنى صف نشط) بعد نجاح الإدراج فحسب. الحكم النهائي
-        /// للفريد بيد الفهرس في المحرك (2601/2627): كل محاولة إدراج داخل
-        /// معاملة قصيرة، والانتهاك الفريد في طور الإدراج = محاولة جديدة برمز
-        /// مختلف (حتى maxAttempts) — لا فحص مسبق يغني عن المحرك ولا غبار عليه.</summary>
+        /// <summary>المرحلة 4 (Upgrade_25): توليد باركود داخلي بسياسة 4→8 خانات
+        /// صاعدة حسب الامتلاء — لمنتج على وحدة من وحداته. بوابة الصلاحية
+        /// والتحقق مطابقان لمسار AddProductBarcodeAsync ما عدا بوابة الوحدة
+        /// المعطَّلة المضافة عمدًا (وحدة ميتة لا يُولَّد لها رمز).
+        /// 📖 التخصيص عملية ذرية واحدة على القاعدة كلها:
+        ///  1) قفل تطبيقي مسمّى 'InternalBarcodeAllocation' بمالك المعاملة
+        ///     (sp_getapplock — نمط EnsureProductBarcodesSchemaAsync): كل
+        ///     طرفية/جهاز يشارك القاعدة يُتسلسل عليه فلا سباق تخصيص مزدوج.
+        ///  2) امتلاء كل طبقة رقمية (4..8) قراءة واحدة GROUP BY LEN — لا
+        ///     مسح جدول لكل مرشَّح.
+        ///  3) أقصر طبقة امتلاؤها دون عتبة السياسة (clsInternalBarcodePolicy)
+        ///     — الصعود أحادي، والنفاد على 8 خانات خطأ صريح لا رمز 9 خانات.
+        ///  4) مسار مُوجَّه (بداية عشوائية + خطوة أولية مشتركة مع 10^L) يجول
+        ///     الطبقة بلا تكرار مرشَّح، وفحص «مشغول؟» seek عبر فهرس البحث —
+        ///     المشغول يشمل المعطَّل والإرثي: الرمز القائم بأي حالة يحجب.
+        ///  5) الإدراج IsGenerated = 1 (حجز دائم) — والفهرس الفريد المُرشَّح
+        ///     سلطة التفرّد النهائية: انتهاكه (سباق إضافة يدوية خارج القفل)
+        ///     يتراجع كليًا ويُعاد التخصيص بمسار جديد حتى maxAttempts.
+        /// لا يكتب فوق أي رمز قائم أبدًا ولا يعطِّله ولا يُعيد توجيه مرآته.
+        /// الحقن الاختباري: randomLongBelow (بداية/خطوة محدَّدة) — الإنتاج
+        /// يمرر null فيأخذ RNG التشفيري.</summary>
         public async Task<Result<int>> GenerateInternalBarcodeAsync(
             int productId, int productUnitId, int actorUserId,
-            int maxAttempts = 5, Func<string>? codeFactory = null)
+            int maxAttempts = 5, Func<long, long>? randomLongBelow = null)
         {
             int actorRole = await GetUserRoleValueAsync(actorUserId);
             if (actorRole < 0 || !AppPermissions.Has(actorRole, AppPermissions.Products))
@@ -1190,52 +1254,138 @@ END";
             if (!unitActive)
                 return Result<int>.Fail("وحدة الباركود معطَّلة.");
 
-            // تاريخ المتجر مرة واحدة قبل الحلقة — كل المحاولات بنفس اليوم بمعنى المحل
-            // (ساعة SQL لا ساعة الجهاز — قاعدة المنزل)، واللحظة (CreatedAt) كذلك
-            DateOnly storeToday = await _storeClock.GetStoreTodayAsync(_dbContext);
-            DateTime storeTodayDt = storeToday.ToDateTime(TimeOnly.MinValue);
+            // اللحظة (CreatedAt) من ساعة SQL لا ساعة الجهاز (قاعدة المنزل) —
+            // التاريخ لم يعد في الرمز أصلًا: السياسة 4→8 أرقام خالصة
             DateTime createdAtUtc = await _storeClock.GetUtcNowAsync(_dbContext);
+
+            var allocConn = (Microsoft.Data.SqlClient.SqlConnection)_dbContext.Database.GetDbConnection();
 
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
-                string code = codeFactory != null ? codeFactory() : GenerateInternalBarcodeCode(storeTodayDt);
-
+                // كل محاولة تخصيص: معاملة جديدة + قسط القفل عليها — القفل بمالك
+                // المعاملة يموت مع التراجع (تصادم فريد أو تعادل 1205)، فالمحاولة
+                // التالية تقسط معاملة وقفلًا جديدين ولا تسير بلا حماية أبدًا
                 await using var transaction = await _dbContext.Database.BeginTransactionAsync();
-                // طور الإدراج مقابل طور المرآة: انتهاك فريد في طور الإدراج = تصادم
-                // رمز يُعاد، وفي طور المرآة (فهرس Products.Barcode) = خلل لا يُخفى
-                // خلف رسالة التصادم فيُفشل صريحًا
+
+                // قفل التخصيص: كل طرفية تشارك القاعدة تنتظر دورها (نمط Ensure)
+                int lockResult;
+                using (var cmd = allocConn.CreateCommand())
+                {
+                    cmd.Transaction = (Microsoft.Data.SqlClient.SqlTransaction)_dbContext.Database.CurrentTransaction!.GetDbTransaction();
+                    cmd.CommandText = "DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource = N'InternalBarcodeAllocation', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 60000; SELECT @r";
+                    lockResult = (int)(await cmd.ExecuteScalarAsync())!;
+                }
+                if (lockResult < 0)
+                {
+                    // مهلة القفل (60 ثانية): طرفية أخرى قيد التخصيص — رفض صريح
+                    // يُعاد للمستدعي (زر «توليد» يُضغط مجددًا) لا انتظار صامت طويل
+                    await transaction.RollbackAsync();
+                    await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "GenerateInternalBarcodeLocked",
+                        $"توليد باركود داخلي للمنتج رقم {productId}: تعذّر قسط قفل التخصيص (طرفية أخرى قيد التخصيص).");
+                    return Result<int>.Fail("تعذر قسط قفل تخصيص الباركود (طرفية أخرى قيد التوليد) — أعد المحاولة.");
+                }
+
+                // ── امتلاء الطبقات: قراءة واحدة مجمّعة (لا مسح لكل مرشَّح) ──
+                // LEN دقيق هنا: قيد CK_ProductBarcodes_BarcodeTrim يمنع تخزين
+                // مسافات طرفية، فلا فرق LEN/DATALENGTH يفسد الطبقة.
+                var occupiedByLength = new Dictionary<int, long>();
+                using (var occCmd = allocConn.CreateCommand())
+                {
+                    occCmd.Transaction = (Microsoft.Data.SqlClient.SqlTransaction)_dbContext.Database.CurrentTransaction!.GetDbTransaction();
+                    occCmd.CommandText = @"
+SELECT LEN(Barcode) AS CodeLength, COUNT_BIG(*) AS Occupied
+FROM dbo.ProductBarcodes
+WHERE Barcode NOT LIKE N'%[^0-9]%'
+GROUP BY LEN(Barcode)";
+                    using var reader = await occCmd.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
+                        occupiedByLength[reader.GetInt32(0)] = reader.GetInt64(1);
+                }
+
+                // النفاد على 8 خانات خطأ عمل صريح — لا رمز 9 خانات صامت أبدًا
+                decimal occ8 = occupiedByLength.GetValueOrDefault(8);
+                if (clsInternalBarcodePolicy.IsNamespaceExhausted(8, occ8))
+                {
+                    await transaction.RollbackAsync();
+                    await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "GenerateInternalBarcodeExhausted",
+                        $"نفاد مساحة أكواد التوليد الداخلية (8 خانات ممتلئة) عند توليد رمز للمنتج رقم {productId}.");
+                    return Result<int>.Fail("نُفدت مساحة أكواد التوليد الداخلي (8 خانات) — راجع المدير.");
+                }
+
+                // أقصر طبقة شغرُها فوق العتبة — الصعود أحادي (لا رجوع لطبقة أقصر)
+                int tier = clsInternalBarcodePolicy.ChooseTierLength(
+                    occupiedByLength.GetValueOrDefault(4),
+                    occupiedByLength.GetValueOrDefault(5),
+                    occupiedByLength.GetValueOrDefault(6),
+                    occupiedByLength.GetValueOrDefault(7));
+                var (start, step) = clsInternalBarcodePolicy.DrawStartAndStep(tier, randomLongBelow);
+
+                // ── المسار المُوجَّه: مرشَّح بمرشَّح حتى سقف الفحص ──
+                // (الخطوة أولية مشتركة مع السعة فيجول الطبقة كلها بلا تكرار —
+                // والسقف MaxCandidateProbes حاجز أمان عند الاكتظاظ القريب)
                 bool inserted = false;
                 try
                 {
-                    var row = new ProductBarcode
+                    string code = string.Empty;
+                    long probe;
+                    for (probe = 0; probe < clsInternalBarcodePolicy.MaxCandidateProbes; probe++)
                     {
-                        ProductId = productId,
-                        ProductUnitId = productUnitId,
-                        Barcode = code,
-                        IsActive = true,
-                        CreatedAt = createdAtUtc
-                    };
-                    _dbContext.ProductBarcodes.Add(row);
-                    await _dbContext.SaveChangesAsync();
-                    inserted = true;
+                        code = clsInternalBarcodePolicy.NextCandidate(start, step, probe, tier);
 
-                    // تدقيق النجاح يُكتب على سياق العملية نفسه فيُلتزم مع المعاملة
-                    clsAudit.Log(_dbContext, actorUserId, "GenerateInternalBarcode",
-                        $"توليد باركود داخلي '{code}' (#{row.ProductBarcodeId}) للمنتج رقم {productId} على الوحدة #{productUnitId}");
+                        // «مشغول؟» بأي حالة (نشط/معطَّل/مولَّد/يدوي): الرمز القائم
+                        // يحجب مرشَّحه — seek عبر IX_ProductBarcodes_Barcode
+                        bool occupied = await _dbContext.ProductBarcodes
+                            .AsNoTracking()
+                            .AnyAsync(b => b.Barcode == code);
+                        if (occupied)
+                            continue;
 
-                    // المرآة تُحسب بعد سريان الإدراج (داخل المعاملة) وتُحفظ بنفسها
-                    await RefreshBarcodeMirrorAsync(productId);
-                    await _dbContext.SaveChangesAsync();
+                        var row = new ProductBarcode
+                        {
+                            ProductId = productId,
+                            ProductUnitId = productUnitId,
+                            Barcode = code,
+                            IsActive = true,
+                            IsGenerated = true, // حجز دائم: لا حذف صفه ولا إعادة رمزه
+                            CreatedAt = createdAtUtc
+                        };
+                        _dbContext.ProductBarcodes.Add(row);
+                        await _dbContext.SaveChangesAsync();
+                        inserted = true;
 
-                    await transaction.CommitAsync();
-                    return Result<int>.Ok(row.ProductBarcodeId, "تم توليد الباركود الداخلي.");
+                        // تدقيق النجاح يُكتب على سياق العملية نفسه فيُلتزم مع المعاملة
+                        clsAudit.Log(_dbContext, actorUserId, "GenerateInternalBarcode",
+                            $"توليد باركود داخلي '{code}' ({tier} خانات، #{row.ProductBarcodeId}) للمنتج رقم {productId} على الوحدة #{productUnitId}");
+
+                        // المرآة تُحسب بعد سريان الإدراج (داخل المعاملة) وتُحفظ بنفسها
+                        await RefreshBarcodeMirrorAsync(productId);
+                        await _dbContext.SaveChangesAsync();
+
+                        await transaction.CommitAsync();
+                        return Result<int>.Ok(row.ProductBarcodeId, "تم توليد الباركود الداخلي.");
+                    }
+
+                    // نُفد سقف الفحص بلا رمز حر (اكتظاظ قريب من العتبة) — رفض
+                    // صريح لا صمت ولا طول إضافي: التخصيص يُعاد لاحقًا من الصفر
+                    await transaction.RollbackAsync();
+                    await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "GenerateInternalBarcodeProbesExhausted",
+                        $"تعذر العثور على رمز حر في مساحة {tier} خانات بعد {clsInternalBarcodePolicy.MaxCandidateProbes} فحصًا للمنتج رقم {productId}.");
+                    return Result<int>.Fail("تعذر العثور على رمز حر في مساحة التوليد الحالية — أعد المحاولة.");
                 }
-                catch (DbUpdateException ex) when ((IsBarcodeUniqueViolation(ex) && !inserted)
-                                                   || IsSqlDeadlock(ex))
+                catch (DbUpdateException ex) when (IsBarcodeUniqueViolation(ex) && !inserted)
                 {
-                    // تصادم فريد (أو قتل تعادل 1205 بين جيلين متوازيين): تراجع ثم
-                    // محاولة أخرى برمز مختلف — الفهرس هو السلطة، والتعادل يُعالج
-                    // كأي محاولة فاشلة يُعاد تنفيذها
+                    // تصادم فريد أثناء الإدراج (سباق إضافة يدوية متوازية خارج
+                    // القفل — الفهرس المُرشَّح سلطة التفرّد): خطأ على مستوى
+                    // العبارة لا يقتل المعاملة في المحرك، لكن المحاولة تُهجر
+                    // كليًا — التراجع يقتل القفل بمالكه معها، والمحاولة التالية
+                    // تقسط معاملة وقفلًا وامتلاءً ومسارًا جديدين بلا بقايا
+                    await transaction.RollbackAsync();
+                    _dbContext.ChangeTracker.Clear();
+                }
+                catch (DbUpdateException ex) when (IsSqlDeadlock(ex))
+                {
+                    // قتل تعادل 1205: المعاملة قُتلت في المحرك — تراجع كليًا
+                    // (يقتل القفل بمالكها معها) والمحاولة التالية تقسطهما من جديد
                     await transaction.RollbackAsync();
                     _dbContext.ChangeTracker.Clear();
                 }
