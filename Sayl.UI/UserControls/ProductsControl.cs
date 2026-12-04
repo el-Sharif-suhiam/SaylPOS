@@ -18,6 +18,13 @@ namespace Sayl.UI.UserControls
         // مفتاح «عرض المعطّلين» في شريط الأدوات — الافتراضي: المنتجات النشطة فقط
         protected override bool SupportsShowDeleted => true;
 
+        // 📖 أربعة أزرار (140+110+140+110) + فواصل تحتاج ~540px، ومع صندوق
+        // البحث 320 + العنوان 160 + حشوة الشريط 24 يطلب الشريط ~1028px —
+        // والمتاح عند الحد الأدنى للنافذة (960) بعد الشريط الجانبي 260
+        // لا يتجاوز ~684px: زرا «تعديل/تعطيل» كانا يُقصّان خلف البحث.
+        // الصف الملفوف يحلّ الالتفاف بدل القص (انظر SectionListControl).
+        protected override bool ToolbarUsesWrappingFlow => true;
+
         protected override async Task LoadDataAsync()
         {
             // الأعمدة قبل انتظار البيانات: أول فتح يظهر الجدول برأسه فورًا

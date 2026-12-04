@@ -28,6 +28,14 @@ namespace Sayl.UI.UserControls
         protected abstract string Title { get; }
         protected virtual bool HasSearch => true;
 
+        // 📖 «صف أزرار ملفوف» — الأقسام التي يكتظ فيها شريطها عند الحد الأدنى
+        // للنافذة ترفع هذا الرايت فتُرسَّى أزرارها في FlowLayoutPanel يلتفّ
+        // لصف ثانٍ بدل أن تُقصّ خلف صندوق البحث (RTL: أول زر يظل أقصى اليمين
+        // كما في حيلة BringToFront الدُّكنة). الافتراضي false = سلوك الإرساء
+        // القديم لأجل بقية الأقسام بلا تغيير.
+        protected virtual bool ToolbarUsesWrappingFlow => false;
+        private FlowLayoutPanel? _toolbarButtons;
+
         protected SectionListControl()
         {
             Dock = DockStyle.Fill;
@@ -122,6 +130,18 @@ namespace Sayl.UI.UserControls
         protected void AddToolbarButton(string text, Color back, Color hover, EventHandler onClick, int width = 130)
         {
             var btn = AppTheme.MakeButton(text, back, hoverColor: hover, height: 42);
+            if (ToolbarUsesWrappingFlow)
+            {
+                // داخل الصف الملفوف: بلا إرساء — التدفق يرتب والهامش يُحترم
+                // (Margin كان مُهمَلًا تحت Dock)، وترتيب الإضافة = الترتيب
+                // البصري (RTL يعكسه تلقائيًا: أول مضاف أقصى اليمين).
+                btn.Dock = DockStyle.None;
+                btn.Margin = new Padding(4, 0, 0, 0);
+                btn.Padding = new Padding(4, 0, 4, 0);
+                btn.Click += onClick;
+                _toolbarButtons!.Controls.Add(btn);
+                return;
+            }
             btn.Dock = DockStyle.Left;
             btn.Width = width;
             btn.Margin = new Padding(4, 0, 0, 0);
@@ -136,6 +156,14 @@ namespace Sayl.UI.UserControls
         protected void AddToolbarGap(int width = 8)
         {
             var spacer = new Panel { Dock = DockStyle.Left, Width = width, BackColor = Color.Transparent };
+            if (ToolbarUsesWrappingFlow)
+            {
+                spacer.Dock = DockStyle.None;
+                spacer.Height = 42;
+                spacer.Margin = Padding.Empty;
+                _toolbarButtons!.Controls.Add(spacer);
+                return;
+            }
             _toolbar.Controls.Add(spacer);
             spacer.BringToFront();
         }
@@ -150,7 +178,7 @@ namespace Sayl.UI.UserControls
             var chk = new CheckBox
             {
                 Text = AppLang.T("Section.ShowInactive"),
-                Dock = DockStyle.Left,
+                Dock = ToolbarUsesWrappingFlow ? DockStyle.None : DockStyle.Left,
                 Width = 150,
                 Height = 44,
                 TextAlign = ContentAlignment.MiddleRight,
@@ -169,6 +197,12 @@ namespace Sayl.UI.UserControls
                 _ = LoadDataAsync();
             };
 
+            if (ToolbarUsesWrappingFlow)
+            {
+                chk.Margin = new Padding(6, 0, 6, 0);
+                _toolbarButtons!.Controls.Add(chk);
+                return;
+            }
             _toolbar.Controls.Add(chk);
             chk.BringToFront();
         }
@@ -184,6 +218,28 @@ namespace Sayl.UI.UserControls
             _toolbar.Height = 66;
             _toolbar.BackColor = AppTheme.CardBg;
             _toolbar.Padding = new Padding(12, 12, 12, 8);
+
+            // 📖 الصف الملفوف (الأقسام المكتظة): FlowLayoutPanel مرسى أسفل
+            // الشريط (أُضيف أولًا فيرسو آخرًا = Bottom) — يلتفّ تلقائيًا لصف
+            // ثانٍ عند الضيق فلا يُقصّ أي زر خلف صندوق البحث، والشريط
+            // AutoSize فيمتد لصف الأزرار الإضافي بدل أن يبتلعه.
+            if (ToolbarUsesWrappingFlow)
+            {
+                _toolbar.AutoSize = true;
+                _toolbar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                _toolbar.MinimumSize = new Size(0, 66);
+                _toolbarButtons = new FlowLayoutPanel
+                {
+                    Dock = DockStyle.Bottom,
+                    AutoSize = true,
+                    AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    WrapContents = true,
+                    FlowDirection = FlowDirection.LeftToRight, // RTL الموروث يعكسه: أول مضاف أقصى اليمين
+                    BackColor = AppTheme.CardBg,
+                    Padding = new Padding(0, 0, 0, 4)
+                };
+                _toolbar.Controls.Add(_toolbarButtons);
+            }
 
             TxtSearch = new TextBox
             {
