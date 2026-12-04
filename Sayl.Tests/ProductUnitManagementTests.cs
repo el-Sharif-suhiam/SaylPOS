@@ -130,9 +130,10 @@ public class ProductUnitManagementTests
         await using (var db = _fx.CreateContext())
         {
             var svc = new clsProductService(db);
-            var pack = await svc.AddProductUnitAsync(productId, "Pack", 6m, pricePerUnit: null, actorUserId: seed.UserId);
+            // المرحلة 7: بلا معامل سعر — سعر الوحدة مشتق من سعر الأساس (20)
+            var pack = await svc.AddProductUnitAsync(productId, "Pack", 6m, actorUserId: seed.UserId);
             Assert.True(pack.IsSuccess, pack.Message);
-            var carton = await svc.AddProductUnitAsync(productId, "Carton", 24m, pricePerUnit: 480m, actorUserId: seed.UserId);
+            var carton = await svc.AddProductUnitAsync(productId, "Carton", 24m, actorUserId: seed.UserId);
             Assert.True(carton.IsSuccess, carton.Message);
         }
 
@@ -150,9 +151,12 @@ public class ProductUnitManagementTests
         Assert.Equal(6m, units[2].FactorToBase);
         Assert.All(units, u => Assert.True(u.IsActive));
 
-        // السعر المخزن للوحدة يُعاد كما هو في وضع التحرير (includeInactive)
+        // المرحلة 7: السعر مشتق في الوضعين معًا (لا استثناء وضع التحرير) —
+        // Carton = 20 (الأساس) × 24 (المعامل) = 480 بخانتين AwayFromZero
         var editorUnits = await new clsProductService(verify).GetProductUnitsAsync(productId, includeInactive: true);
         Assert.Equal(480m, editorUnits.Single(u => u.Name == "Carton").PricePerUnit);
+        // ووضع العرض مشتق أيضًا — Pack = 20 × 6 = 120
+        Assert.Equal(120m, units.Single(u => u.Name == "Pack").PricePerUnit);
     }
 
     // ══ 2) تكرار الاسم لنفس المنتج مرفوض — والاسم نفسه لمنتج آخر مسموح ══
@@ -182,10 +186,12 @@ public class ProductUnitManagementTests
         Assert.True(other.IsSuccess, other.Message);
     }
 
-    // ══ 3) التحقق: اسم فارغ/أطول من 20، معامل صفر/سالب/7 خانات، سعر سالب ══
+    // ══ 3) التحقق: اسم فارغ/أطول من 20، معامل صفر/سالب/7 خانات ══
+    // (المرحلة 7: بلا تحقق سعر — الحقل أُزيل من الواجهة والخدمة معًا؛
+    // سعر الوحدة مشتق من سعر الأساس ولا يُدخل أصلًا)
 
     [Fact]
-    public async Task Validation_EmptyName_LongName_ZeroOrNegativeFactor_7dpFactor_NegativePrice_Rejected()
+    public async Task Validation_EmptyName_LongName_ZeroOrNegativeFactor_7dpFactor_Rejected()
     {
         string marker = $"pu3-{Guid.NewGuid():N}"[..12];
         var seed = await SeedAsync(marker);
@@ -201,7 +207,6 @@ public class ProductUnitManagementTests
         Assert.False((await svc.AddProductUnitAsync(productId, "سالب", -1m, actorUserId: seed.UserId)).IsSuccess);
         // دقة مفرطة: 7 منازل عشرية تُرفض لا تُقرَّب
         Assert.False((await svc.AddProductUnitAsync(productId, "دقة", 0.1234567m, actorUserId: seed.UserId)).IsSuccess);
-        Assert.False((await svc.AddProductUnitAsync(productId, "سعر", 2m, pricePerUnit: -0.5m, actorUserId: seed.UserId)).IsSuccess);
 
         // المقابل: 6 خانات مقبولة
         var ok = await svc.AddProductUnitAsync(productId, "رطل", 0.453592m, actorUserId: seed.UserId);
@@ -675,5 +680,65 @@ public class ProductUnitManagementTests
             CostPrice = 0m
         }, seed.UserId);
         Assert.True(serviceNoUnit.IsSuccess, serviceNoUnit.Message);
+    }
+
+    // ══ 9) المرحلة 7 — السعر المشتق: الحلّي يشتق من الأساس (لا يقرأ المخزن
+    //        الإرثي)، وتحديث الوحدة لا يمس القيمة المخزنة القديمة إطلاقًا ══
+
+    [Fact]
+    public async Task DerivedPricing_ResolveDerives_UpdateNeverTouchesLegacyStoredValue()
+    {
+        string marker = $"pu9-{Guid.NewGuid():N}"[..12];
+        var seed = await SeedAsync(marker);
+        int productId = await SeedProductWithUnitAsync(seed, "اشتقاق", "حبة"); // أساس 20
+
+        int unitId, altBarcodeId;
+        string altCode;
+        await using (var db = _fx.CreateContext())
+        {
+            var svc = new clsProductService(db);
+            var added = await svc.AddProductUnitAsync(productId, "علبة", 6m, actorUserId: seed.UserId);
+            Assert.True(added.IsSuccess, added.Message);
+            unitId = added.Data;
+
+            // قيمة مخزنة إرثية قديمة (سيناريو الترقية: صفوف كتبتها نسخة سابقة)
+            var unit = await db.ProductUnits.SingleAsync(u => u.ProductUnitId == unitId);
+            unit.PricePerUnit = 999.99m;
+            await db.SaveChangesAsync();
+
+            // باركود على الوحدة البديلة كي يشير الحلّ إليها
+            altCode = $"pu9{Guid.NewGuid():N}"[..12];
+            var addBc = await svc.AddProductBarcodeAsync(productId, unitId, altCode, seed.UserId);
+            Assert.True(addBc.IsSuccess, addBc.Message);
+            altBarcodeId = addBc.Data!;
+        }
+
+        // 1) الحلّي يشتق من سعر الأساس (20 × 6 = 120 بخانتين AwayFromZero)
+        //    ولا يقرأ القيمة المخزنة الإرثية — الكاشير يرى ما تعتمده دورة البيع
+        await using (var db = _fx.CreateContext())
+        {
+            var resolved = await new clsProductService(db).ResolveBarcodeAsync(altCode);
+            Assert.True(resolved.IsSuccess, resolved.Message);
+            Assert.Equal(unitId, resolved.Data!.ProductUnitId);
+            Assert.Equal(120m, resolved.Data!.UnitPrice);
+        }
+
+        // 2) تحديث الوحدة (إعادة تسمية) لا يمس القيمة المخزنة — لا تصفير ولا كتابة
+        await using (var db = _fx.CreateContext())
+        {
+            var upd = await new clsProductService(db).UpdateProductUnitAsync(unitId, "علبة-ج", 6m, actorUserId: seed.UserId);
+            Assert.True(upd.IsSuccess, upd.Message);
+        }
+        await using (var verify = _fx.CreateContext())
+        {
+            var stored = await verify.ProductUnits.AsNoTracking()
+                .SingleAsync(u => u.ProductUnitId == unitId);
+            Assert.Equal("علبة-ج", stored.Name);
+            Assert.Equal(999.99m, stored.PricePerUnit); // التاريخ كما هو حرفيًا
+
+            // 3) وقائمة الوحدات تعرض المشتق في الوضعين — 120 لا 999.99
+            var listed = await new clsProductService(verify).GetProductUnitsAsync(productId, includeInactive: true);
+            Assert.Equal(120m, listed.Single(u => u.ProductUnitId == unitId).PricePerUnit);
+        }
     }
 }

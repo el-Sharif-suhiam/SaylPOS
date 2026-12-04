@@ -36,19 +36,19 @@ namespace Sayl.UI.Forms
         /// <summary>صف وحدة في المحرر: ProductUnitId = 0 يعني لم تُحفظ بعد
         /// (تُضاف بعد نجاح حفظ المنتج). أصل القيم (Orig*) يُحفظ عند التحميل
         /// ليُرسل تحديث فقط للمُغيَّر فعليًا. PendingDeactivate = طلب تعطيل
-        /// في هذه الجلسة (يُنفَّذ عبر DeactivateProductUnitAsync عند الحفظ).</summary>
+        /// في هذه الجلسة (يُنفَّذ عبر DeactivateProductUnitAsync عند الحفظ).
+        /// المرحلة 7: بلا حقلي Price/OrigPrice — سعر الوحدة مشتق من سعر
+        /// الأساس على القراءة (الشبكة تشتقه للعرض) ولا يُدخل ولا يُحفظ.</summary>
         private sealed class UnitRow
         {
             public int ProductUnitId;
             public string Name = "";
             public decimal Factor = 1m;
-            public decimal? Price;
             public bool OrigActive;
             public bool InDb;
             public bool PendingDeactivate;
             public string OrigName = "";
             public decimal OrigFactor;
-            public decimal? OrigPrice;
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -368,7 +368,7 @@ namespace Sayl.UI.Forms
             {
                 if (row.ProductUnitId == 0)
                 {
-                    var added = await productService.AddProductUnitAsync(productId, row.Name, row.Factor, row.Price, actorUserId);
+                    var added = await productService.AddProductUnitAsync(productId, row.Name, row.Factor, actorUserId);
                     if (!added.IsSuccess)
                         return $"«{row.Name}»: {added.Message}";
                     row.ProductUnitId = added.Data;
@@ -380,9 +380,9 @@ namespace Sayl.UI.Forms
                         return $"«{row.Name}»: {deact.Message}";
                 }
                 else if (row.InDb && !row.PendingDeactivate &&
-                         (row.Name != row.OrigName || row.Factor != row.OrigFactor || row.Price != row.OrigPrice))
+                         (row.Name != row.OrigName || row.Factor != row.OrigFactor))
                 {
-                    var upd = await productService.UpdateProductUnitAsync(row.ProductUnitId, row.Name, row.Factor, row.Price, actorUserId);
+                    var upd = await productService.UpdateProductUnitAsync(row.ProductUnitId, row.Name, row.Factor, actorUserId);
                     if (!upd.IsSuccess)
                         return $"«{row.Name}»: {upd.Message}";
                 }
@@ -395,10 +395,11 @@ namespace Sayl.UI.Forms
         private bool IsDuplicateName(string name, UnitRow? except) =>
             _unitRows.Any(r => !ReferenceEquals(r, except) && r.Name == name);
 
-        /// <summary>إضافة وحدة بديلة جديدة (صف بلا معرف — يُحفظ بعد المنتج).</summary>
+        /// <summary>إضافة وحدة بديلة جديدة (صف بلا معرف — يُحفظ بعد المنتج).
+        /// المرحلة 7: النافذة بلا سعر — سعر الوحدة مشتق من سعر الأساس.</summary>
         private void AddUnitRow()
         {
-            using var dlg = new UnitInputForm(null, 1m, null);
+            using var dlg = new UnitInputForm(null, 1m);
             if (dlg.ShowDialog(this) != DialogResult.OK)
                 return;
 
@@ -413,7 +414,6 @@ namespace Sayl.UI.Forms
                 ProductUnitId = 0,
                 Name = dlg.UnitName,
                 Factor = dlg.Factor,
-                Price = dlg.Price,
                 OrigActive = true,
                 InDb = false
             });
@@ -430,7 +430,7 @@ namespace Sayl.UI.Forms
             }
 
             var row = _unitRows[idx];
-            using var dlg = new UnitInputForm(row.Name, row.Factor, row.Price);
+            using var dlg = new UnitInputForm(row.Name, row.Factor);
             if (dlg.ShowDialog(this) != DialogResult.OK)
                 return;
 
@@ -442,7 +442,6 @@ namespace Sayl.UI.Forms
 
             row.Name = dlg.UnitName;
             row.Factor = dlg.Factor;
-            row.Price = dlg.Price;
             ReloadGrid();
         }
 
@@ -478,8 +477,8 @@ namespace Sayl.UI.Forms
         }
 
         /// <summary>تحميل وحدات المنتج للتعديل — المعطلة ظاهرة أيضًا
-        /// (includeInactive: true) بأسعارها المخزنة الخام. فشل التحميل لا
-        /// يمنع تحرير بقية حقول المنتج.</summary>
+        /// (includeInactive: true) بسعر مشتق موحد (المرحلة 7: الاشتقاق في
+        /// الوضعين). فشل التحميل لا يمنع تحرير بقية حقول المنتج.</summary>
         private async Task LoadUnitRowsAsync()
         {
             if (_existing == null)
@@ -497,12 +496,10 @@ namespace Sayl.UI.Forms
                         ProductUnitId = u.ProductUnitId,
                         Name = u.Name,
                         Factor = u.FactorToBase,
-                        Price = u.PricePerUnit,
                         OrigActive = u.IsActive,
                         InDb = true,
                         OrigName = u.Name,
-                        OrigFactor = u.FactorToBase,
-                        OrigPrice = u.PricePerUnit
+                        OrigFactor = u.FactorToBase
                     })
                     .ToList();
                 ReloadGrid();
@@ -519,10 +516,18 @@ namespace Sayl.UI.Forms
             foreach (var u in _unitRows)
             {
                 bool active = u.InDb ? u.OrigActive && !u.PendingDeactivate : true;
+
+                // المرحلة 7: سعر العمود مشتق حيًّا (سعر الأساس × المعامل،
+                // مقرَّبًا لخانتين كما تشتقه الخدمة والحلّي) — ما تعرضه الشبكة
+                // هو ما تعتمده دورة البيع فعلًا، لا قيمة مخزنة قديمة
+                decimal? price = _existing is { BasePrice: > 0m }
+                    ? Math.Round(_existing.BasePrice * u.Factor, 2, MidpointRounding.AwayFromZero)
+                    : null;
+
                 _gridUnits.Rows.Add(
                     u.Name,
                     u.Factor.ToString("0.######"),
-                    u.Price?.ToString("0.##") ?? "-",
+                    price?.ToString("0.##") ?? "-",
                     active ? AppLang.T("Common.Status.Active") : AppLang.T("Common.Status.Inactive"));
             }
         }
@@ -537,25 +542,27 @@ namespace Sayl.UI.Forms
     /// <summary>نافذة إدخال/تحرير وحدة بديلة (المرحلة 6) — نموذج صغير مستقل:
     /// بلا KeyPreview فالكتابة الطبيعية تعمل فيه دائمًا (التقاط الماسح في
     /// النافذة الأم لا يمتد هنا). التحقق هنا ودي وسبق، والحكم النهائي
-    /// بقواعد الخدمة (ValidateUnitFields + قيد الفردية في القاعدة).</summary>
+    /// بقواعد الخدمة (ValidateUnitFields + قيد الفردية في القاعدة).
+    /// المرحلة 7: بلا حقل سعر — سعر الوحدة البديلة مشتق من سعر الأساس
+    /// على المنتج (القاعدة الموثَّقة: الحقيقة المخزنة تبقى سعر الأساس،
+    /// ودورة البيع تحسب الإجمالي (UnitPrice ?? BasePrice) × كمية الأساس) —
+    /// حقل سعر يدوي هنا كان يوهم المدير بقيمة تتجاهلها دورة البيع فحُذف.</summary>
     public class UnitInputForm : Form
     {
         private readonly TextBox _txtName = null!;
         private readonly TextBox _txtFactor = null!;
-        private readonly TextBox _txtPrice = null!;
 
         public string UnitName { get; private set; } = "";
         public decimal Factor { get; private set; } = 1m;
-        public decimal? Price { get; private set; }
 
         /// <summary>initial قيم سطر قائم للتحرير، أو null لإضافة وحدة جديدة
         /// (primitives لا UnitRow — النوع خاص بالنافذة الأم).</summary>
-        internal UnitInputForm(string? initialName, decimal initialFactor, decimal? initialPrice)
+        internal UnitInputForm(string? initialName, decimal initialFactor)
         {
             Text = AppLang.T("Products.Units.DialogTitle");
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(360, 250);
+            ClientSize = new Size(360, 200);
             MaximizeBox = false;
             MinimizeBox = false;
             RightToLeft = RightToLeft.Yes;
@@ -567,17 +574,16 @@ namespace Sayl.UI.Forms
             _txtName = MakeField(AppLang.T("Common.Label.Name"), x, 20, w, initialName ?? "");
             _txtName.MaxLength = 20;
             _txtFactor = MakeField(AppLang.T("Products.Units.ColFactor"), x, 78, w, initialFactor.ToString("0.######"));
-            _txtPrice = MakeField(AppLang.T("Products.Units.ColPrice"), x, 136, w, initialPrice?.ToString("0.##") ?? "");
 
             var btnOk = AppTheme.MakeButton(AppLang.T("Common.Button.Save"), AppTheme.Primary, hoverColor: AppTheme.PrimaryDark);
-            btnOk.Bounds = new Rectangle(x, 192, 150, 44);
+            btnOk.Bounds = new Rectangle(x, 142, 150, 44);
             btnOk.Click += (_, _) => Confirm();
 
             var btnCancel = AppTheme.MakeButton(AppLang.T("Common.Button.Cancel"), AppTheme.Bg, foreColor: AppTheme.TextPrimary, hoverColor: AppTheme.BorderColor);
-            btnCancel.Bounds = new Rectangle(190, 192, 140, 44);
+            btnCancel.Bounds = new Rectangle(190, 142, 140, 44);
             btnCancel.DialogResult = DialogResult.Cancel;
 
-            Controls.AddRange(new Control[] { _txtName, _txtFactor, _txtPrice, btnOk, btnCancel });
+            Controls.AddRange(new Control[] { _txtName, _txtFactor, btnOk, btnCancel });
             AcceptButton = btnOk;
             CancelButton = btnCancel;
         }
@@ -610,20 +616,8 @@ namespace Sayl.UI.Forms
                 return;
             }
 
-            decimal? price = null;
-            if (!string.IsNullOrWhiteSpace(_txtPrice.Text))
-            {
-                if (!decimal.TryParse(_txtPrice.Text?.Trim(), out decimal p) || p < 0m)
-                {
-                    UiHelpers.ShowError(this, AppLang.T("Products.Units.PriceInvalid"));
-                    return;
-                }
-                price = p;
-            }
-
             UnitName = name;
             Factor = factor;
-            Price = price;
             DialogResult = DialogResult.OK;
         }
 

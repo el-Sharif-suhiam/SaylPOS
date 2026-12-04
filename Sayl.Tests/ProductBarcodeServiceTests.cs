@@ -65,12 +65,13 @@ public class ProductBarcodeServiceTests
         return r.Data!;
     }
 
-    /// <summary>وحدة إدخال بديلة عبر مسار الإنتاج (AddProductUnitAsync).</summary>
+    /// <summary>وحدة إدخال بديلة عبر مسار الإنتاج (AddProductUnitAsync —
+    /// المرحلة 7: بلا معامل سعر، سعر الوحدة مشتق من سعر الأساس).</summary>
     private async Task<int> AddAltUnitAsync(TestSeed seed, string name, decimal factor)
     {
         await using var db = _fx.CreateContext();
         var r = await new clsProductService(db).AddProductUnitAsync(
-            seed.ProductId, name, factor, null, seed.UserId);
+            seed.ProductId, name, factor, seed.UserId);
         Assert.True(r.IsSuccess, r.Message);
         return r.Data!;
     }
@@ -81,7 +82,7 @@ public class ProductBarcodeServiceTests
     {
         await using var db = _fx.CreateContext();
         var r = await new clsProductService(db).AddProductUnitAsync(
-            productId, name, factor, null, actor.UserId);
+            productId, name, factor, actor.UserId);
         Assert.True(r.IsSuccess, r.Message);
         return r.Data!;
     }

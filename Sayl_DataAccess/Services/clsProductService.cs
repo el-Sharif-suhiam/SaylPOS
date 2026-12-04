@@ -817,7 +817,13 @@ END";
                 UnitName = row.ProductUnit.Name,
                 UnitIsBase = row.ProductUnit.IsBase,
                 UnitFactorToBase = row.ProductUnit.FactorToBase,
-                UnitPrice = row.ProductUnit.PricePerUnit,
+                // المرحلة 7: السعر المعروض للماسح مشتق دائمًا من سعر الأساس
+                // (النقطة البيع تحسب الإجمالي (UnitPrice ?? BasePrice) × كمية
+                // الأساس) — القيمة المخزنة PricePerUnit إرثية لا تُقرأ هنا
+                // كي يرى الكاشير ما تعتمده دورة البيع فعلًا
+                UnitPrice = row.Product.BasePrice > 0m && row.ProductUnit.FactorToBase > 0m
+                    ? Math.Round(row.Product.BasePrice * row.ProductUnit.FactorToBase, 2, MidpointRounding.AwayFromZero)
+                    : (decimal?)null,
                 UnitIsActive = row.ProductUnit.IsActive
             });
         }
@@ -1534,13 +1540,17 @@ GROUP BY LEN(Barcode)";
         }
 
         /// <summary>المرحلة 5: وحدات المنتج للاختيار في الواجهات —
-        /// الوحدة الأساس أولًا (IsBase = 1) ثم الباقية بالاسم. PricePerUnit
-        /// للعرض فقط (سعر الأساس × المعامل، مقرّب لخانتين) — الحقيقة المخزنة
-        /// تبقى سعر الأساس على المنتج. المنتج غير الموجود = قائمة فارغة
+        /// الوحدة الأساس أولًا (IsBase = 1) ثم الباقية بالاسم. المنتج غير الموجود = قائمة فارغة
         /// (الواجهة تُسقط عمود الوحدات إلى الأساس).
         /// المرحلة 6: includeInactive (لتحرير وحدات المنتج) يجلب المعطلة
-        /// أيضًا ويعيد PricePerUnit المخزن كما هو — الواجهة الافتراضية
-        /// (false) تبقى نشطة حصرًا بسعر العرض المشتق كما كانت.</summary>
+        /// أيضًا.
+        /// المرحلة 7 — القاعدة الموثَّقة: «الحقيقة المخزنة تبقى سعر الأساس
+        /// على المنتج» وسعر الوحدة البديلة مشتق منها (الأساس × المعامل،
+        /// مقرَّبًا لخانتين AwayFromZero). الاشتقاق في الوضعين معًا (عرض
+        /// وتحرير): الشبكة تعرض ما تعتمده دورة البيع فعلًا —
+        /// الإجمالي = (UnitPrice ?? BasePrice) × كمية الأساس — فلا يظهر
+        /// سعر مخزَّن قديم تعترضه دورة البيع. القيم المخزنة PricePerUnit
+        /// الإرثية تبقى في القاعدة بلا كتابة (لا فقد تاريخ) ولا تُقرأ.</summary>
         public async Task<List<DtoProductUnit>> GetProductUnitsAsync(int productId, bool includeInactive = false)
         {
             var product = await _dbContext.Products
@@ -1574,16 +1584,12 @@ GROUP BY LEN(Barcode)";
                 .ToListAsync();
 
             // سعر وحدة الإدخال للعرض فقط — يُشتق من سعر الأساس المخزن على
-            // المنتج (لا يُعتمد على PricePerUnit المخزن القديم إن اختلفت
-            // لأن الحقيقة المخزنة هي سعر الأساس). وضع التحرير (includeInactive)
-            // يعيد القيمة المخزنة كما هي ليحررها المستخدم.
-            if (!includeInactive)
+            // المنتج في الوضعين معًا (لا استثناء وضع التحرير): الحقيقة المخزنة
+            // هي سعر الأساس والواجهة تعرض ما تعتمده دورة البيع فعلًا
+            foreach (var unit in units)
             {
-                foreach (var unit in units)
-                {
-                    if (product.BasePrice > 0m && unit.FactorToBase > 0m)
-                        unit.PricePerUnit = Math.Round(product.BasePrice * unit.FactorToBase, 2, MidpointRounding.AwayFromZero);
-                }
+                if (product.BasePrice > 0m && unit.FactorToBase > 0m)
+                    unit.PricePerUnit = Math.Round(product.BasePrice * unit.FactorToBase, 2, MidpointRounding.AwayFromZero);
             }
 
             return units;
@@ -1600,8 +1606,9 @@ GROUP BY LEN(Barcode)";
         /// <summary>تحقق مشترك لحقول وحدة المنتج — يُعيد رسالة الرفض أو null.
         /// الاسم: غير فارغ بعد القص وبحد 20 حرفًا (عرض العمود NVARCHAR(20)).
         /// المعامل: أكبر من صفر وبخانات لا تتجاوز 6 (DECIMAL(18,6)) — خانات
-        /// أكثر = دقة مفرطة تُرفض لا تُقرَّب. السعر: صفر أو أكثر أو null.</summary>
-        private static string? ValidateUnitFields(string? name, decimal factorToBase, decimal? pricePerUnit)
+        /// أكثر = دقة مفرطة تُرفض لا تُقرَّب. (المرحلة 7: بلا معامل سعر —
+        /// سعر الوحدة مشتق من سعر الأساس ولا يُدخل ولا يُتحقق منه هنا.)</summary>
+        private static string? ValidateUnitFields(string? name, decimal factorToBase)
         {
             if (string.IsNullOrWhiteSpace(name))
                 return "اسم الوحدة مطلوب.";
@@ -1615,9 +1622,6 @@ GROUP BY LEN(Barcode)";
             // دقة مفرطة: تقريب إلى 6 خانات يُغيّر القيمة ⇒ كان بها أكثر من 6
             if (Math.Round(factorToBase, 6) != factorToBase)
                 return "معامل التحويل يتجاوز 6 منازل عشرية — دقة مفرطة غير مسموحة.";
-
-            if (pricePerUnit.HasValue && pricePerUnit.Value < 0m)
-                return "سعر الوحدة يجب أن يكون صفراً أو أكثر.";
 
             return null;
         }
@@ -1639,9 +1643,13 @@ GROUP BY LEN(Barcode)";
 
         /// <summary>المرحلة 6: إضافة وحدة بديلة لمنتج — نشطة فورًا وغير أساس.
         /// الاسم فريد لكل منتج بمطابقة قيد الفردية في القاعدة (UQ_ProductUnits_Product_Name
-        /// عبر تساوي EF الذي يُترجم لمقارنة العمود نفسها — يتضمن اسم صف الأساس).</summary>
+        /// عبر تساوي EF الذي يُترجم لمقارنة العمود نفسها — يتضمن اسم صف الأساس).
+        /// المرحلة 7: بلا معامل سعر — سعر الوحدة مشتق من سعر الأساس على المنتج
+        /// (القاعدة الموثَّقة: الحقيقة المخزنة تبقى سعر الأساس) فلا يُدخل سعر
+        /// تتجاهله دورة البيع؛ العمود PricePerUnit يبقى في القاعدة للتاريخ
+        /// ولا تلمسه مسارات الإضافة/التعديل (قيمه الإرثية كما هي).</summary>
         public async Task<Result<int>> AddProductUnitAsync(int productId, string name,
-            decimal factorToBase, decimal? pricePerUnit = null, int actorUserId = 0)
+            decimal factorToBase, int actorUserId = 0)
         {
             int actorRole = await GetUserRoleValueAsync(actorUserId);
             if (actorRole < 0 || !AppPermissions.Has(actorRole, AppPermissions.Products))
@@ -1658,7 +1666,7 @@ GROUP BY LEN(Barcode)";
             if (!productExists)
                 return Result<int>.Fail("المنتج غير موجود.");
 
-            string? validationError = ValidateUnitFields(name, factorToBase, pricePerUnit);
+            string? validationError = ValidateUnitFields(name, factorToBase);
             if (validationError != null)
                 return Result<int>.Fail(validationError);
 
@@ -1675,7 +1683,8 @@ GROUP BY LEN(Barcode)";
                 Name = trimmed,
                 FactorToBase = factorToBase,
                 IsBase = false,
-                PricePerUnit = pricePerUnit,
+                // المرحلة 7: PricePerUnit لا يُكتب هنا — سعر الوحدة مشتق من
+                // سعر الأساس على القراءة (العمود يبقى للتاريخ فقط)
                 IsActive = true,
                 CreatedAt = await _storeClock.GetUtcNowAsync(_dbContext)
             };
@@ -1689,11 +1698,14 @@ GROUP BY LEN(Barcode)";
         /// اللقطات النصية على الفواتير القديمة تُبقي نصها القديم فلا يتغير
         /// معناها (سياسة اللقطة). تغيير المعامل يُرفض للوحدة المستخدمة في أي
         /// فاتورة سابقة: الكميات المسجلة حُسبت بالمعامل القديم وتغييره يُعيد
-        /// كتابة معنى التاريخ. السعر قابل للتعديل دائمًا. الوحدة الأساس لا
+        /// كتابة معنى التاريخ. الوحدة الأساس لا
         /// تُعدل من هنا (عاملها 1 بقيد CK_ProductUnits_BaseFactor وتُدار من
-        /// حقل وحدة الأساس على المنتج).</summary>
+        /// حقل وحدة الأساس على المنتج).
+        /// المرحلة 7: بلا معامل سعر — سعر الوحدة مشتق من سعر الأساس على القراءة؛
+        /// القيمة المخزنة PricePerUnit إرثية لا تُمسّ هنا (لا تُصفَّر ولا تُعاد
+        /// كتابة — إيقاف الإسناد كليًا يفصل مسار التعديل عن عمود التاريخ).</summary>
         public async Task<Result> UpdateProductUnitAsync(int productUnitId, string name,
-            decimal factorToBase, decimal? pricePerUnit = null, int actorUserId = 0)
+            decimal factorToBase, int actorUserId = 0)
         {
             int actorRole = await GetUserRoleValueAsync(actorUserId);
             if (actorRole < 0 || !AppPermissions.Has(actorRole, AppPermissions.Products))
@@ -1711,7 +1723,7 @@ GROUP BY LEN(Barcode)";
             if (unit.IsBase)
                 return Result.Fail("الوحدة الأساس تُدار من حقل وحدة الأساس في شاشة المنتج.");
 
-            string? validationError = ValidateUnitFields(name, factorToBase, pricePerUnit);
+            string? validationError = ValidateUnitFields(name, factorToBase);
             if (validationError != null)
                 return Result.Fail(validationError);
 
@@ -1741,7 +1753,8 @@ GROUP BY LEN(Barcode)";
 
             unit.Name = trimmed;
             unit.FactorToBase = factorToBase;
-            unit.PricePerUnit = pricePerUnit;
+            // المرحلة 7: PricePerUnit لا يُسند هنا — تعديل الوحدة لا يصفّر
+            // ولا يعيد كتابة القيمة المخزنة الإرثية (التاريخ بلا مساس)
 
             await _dbContext.SaveChangesAsync();
             return Result.Ok("تم تحديث الوحدة بنجاح.");
