@@ -99,7 +99,8 @@ $sqlSources = @(
     (Join-Path $repoRoot "Upgrade_22_QuantityColumnsDecimal.sql"),
     (Join-Path $repoRoot "Upgrade_23_ProductBarcodes.sql"),
     (Join-Path $repoRoot "Upgrade_24_BarcodeUnitIntegrity.sql"),
-    (Join-Path $repoRoot "Upgrade_25_InternalBarcodePolicy.sql")
+    (Join-Path $repoRoot "Upgrade_25_InternalBarcodePolicy.sql"),
+    (Join-Path $repoRoot "Upgrade_26_MonthlyBarcodeSequence.sql")
 )
 $stagingXml = Join-Path $stagingDb "xml"
 New-Item -ItemType Directory -Path $stagingXml -Force | Out-Null

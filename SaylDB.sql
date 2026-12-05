@@ -501,6 +501,35 @@ CREATE TABLE InvoiceNumberCounters
 );
 GO
 
+-----------------------------------------------------------
+-- 13e) Create BarcodeNumberCounters (Upgrade_26)
+--      Monthly internal barcode sequence YYYYMMNNNNNN: one
+--      counter row per store-local month (Period 'YYYYMM'
+--      primary key) shared across ALL terminals. LastNumber
+--      = highest sequence allocated in that month; the
+--      runtime generator advances it inside the allocation
+--      transaction (app lock 'BarcodeNumber:YYYYMM') so a
+--      rolled-back insertion rolls the counter back too.
+--      Capacity 999999 per month: exhaustion is an explicit
+--      business error, never a wraparound.
+-----------------------------------------------------------
+CREATE TABLE BarcodeNumberCounters
+(
+    Period CHAR(6) NOT NULL
+        CONSTRAINT PK_BarcodeNumberCounters PRIMARY KEY,
+    LastNumber INT NOT NULL
+        CONSTRAINT DF_BarcodeNumberCounters_LastNumber DEFAULT (0)
+        CONSTRAINT CK_BarcodeNumberCounters_Number
+            CHECK (LastNumber BETWEEN 0 AND 999999),
+    LastUpdatedAtUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_BarcodeNumberCounters_UpdatedAt DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT CK_BarcodeNumberCounters_Period
+        CHECK (Period LIKE '[0-9][0-9][0-9][0-9][0-9][0-9]'
+               AND SUBSTRING(Period, 5, 2) BETWEEN '01' AND '12'
+               AND SUBSTRING(Period, 1, 4) BETWEEN '2000' AND '2099')
+);
+GO
+
 -- Duplicates of a completed number are engine-barred; unnumbered (NULL)
 -- rows stay free until the migration/generator assigns them.
 CREATE UNIQUE INDEX UQ_Invoices_InvoiceNumber

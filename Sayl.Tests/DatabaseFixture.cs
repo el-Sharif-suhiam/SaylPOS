@@ -84,6 +84,8 @@ public sealed partial class DatabaseFixture : IAsyncLifetime
             ExecuteBatches(LoadUpgrade24Script());
             // سياسة التوليد الداخلي 4→8: عمود IsGenerated + فهرس الحجز الدائم (Upgrade_25)
             ExecuteBatches(LoadUpgrade25Script());
+            // التسلسل الشهري YYYYMMNNNNNN: جدول عدّاد الشهر (Upgrade_26)
+            ExecuteBatches(LoadUpgrade26Script());
             // بوابة فشل-آمن: الهوية يجب أن تُتحقق قبل أن يلمس أي اختبار البيانات
             VerifyTestDatabaseIdentity();
             return Task.CompletedTask;
@@ -201,6 +203,9 @@ public sealed partial class DatabaseFixture : IAsyncLifetime
 
     private static string LoadUpgrade25Script() =>
         File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_25_InternalBarcodePolicy.sql"));
+
+    private static string LoadUpgrade26Script() =>
+        File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_26_MonthlyBarcodeSequence.sql"));
 
     /// <summary>
     /// إسقاط قاعدة اختبار بالاسم المطلوب — بعد حاجزين إلزاميين:

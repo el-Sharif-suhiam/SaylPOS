@@ -36,6 +36,7 @@ public partial class SaylDbContext : DbContext
     public virtual DbSet<InvoiceItem> InvoiceItems { get; set; }
 
     public virtual DbSet<InvoiceNumberCounter> InvoiceNumberCounters { get; set; }
+    public virtual DbSet<BarcodeNumberCounter> BarcodeNumberCounters { get; set; }
 
     public virtual DbSet<Party> Parties { get; set; }
 
@@ -428,6 +429,23 @@ public partial class SaylDbContext : DbContext
             entity.HasKey(e => e.NumberYear).HasName("PK_InvoiceNumberCounters");
 
             entity.Property(e => e.NumberYear).ValueGeneratedNever();
+            entity.Property(e => e.LastUpdatedAtUtc).HasDefaultValueSql("(sysutcdatetime())");
+        });
+
+        modelBuilder.Entity<BarcodeNumberCounter>(entity =>
+        {
+            // عدّاد التسلسل الشهري للباركود الداخلي (Upgrade_26): صف واحد لكل
+            // شهر بمعنى المتجر (Period 'YYYYMM')، LastNumber لا يُخفَّض أبدًا
+            // (قيد محرك 0..999999) — المولّد يقرؤه ويحدّثه داخل معاملة التخصيص
+            // نفسها (قفل تطبيقي بمفتاح الشهر) فتراجع الإدراج يتراجع معه.
+            entity.ToTable("BarcodeNumberCounters");
+            entity.HasKey(e => e.Period).HasName("PK_BarcodeNumberCounters");
+
+            entity.Property(e => e.Period)
+                .IsRequired()
+                .HasColumnType("char(6)")
+                .HasMaxLength(6)
+                .ValueGeneratedNever();
             entity.Property(e => e.LastUpdatedAtUtc).HasDefaultValueSql("(sysutcdatetime())");
         });
 

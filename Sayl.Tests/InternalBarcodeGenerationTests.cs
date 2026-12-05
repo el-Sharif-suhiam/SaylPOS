@@ -2,23 +2,23 @@ using System.Globalization;
 using Common.Results;
 using Microsoft.EntityFrameworkCore;
 using Sayl.Core.Data;
+using Sayl.Core.Models;
 using Sayl.Core.Services;
 using Xunit;
 
 namespace Sayl.Tests;
 
 /// <summary>
-/// المرحلة 4/Upgrade_25 — التوليد الداخلي على clsProductService بسياسة 4→8
-/// خانات صاعدة حسب الامتلاء (clsInternalBarcodePolicy): الرمز أرقام خالصة
-/// (4–8 خانات، الأصفار البادئة محفوظة — محايد الثقافة مثبَّتًا)، والتخصيص
-/// ذرّي تحت قفل تطبيقي مسمّى (InternalBarcodeAllocation) بمالك المعاملة،
-/// والفهرس الفريد المُرشَّح (WHERE IsGenerated = 1) سلطة التفرّد النهائية —
-/// مسار مُوجَّه (بداية عشوائية + خطوة أولية مشتركة) يجول الطبقة بلا تكرار،
-/// والمشغول بأي حالة يحجب مرشَّحه، والإدراج IsGenerated = 1 حجز دائم لا
-/// يُحذف ولا يُعاد رمزه. مسار الاستنفاد (maxAttempts بلا رمز حر) غير قابل
-/// للاجبار على نطاق واقعي (يتطلب 1000 رمز مشغول متتالي × 5 محاولات) —
-/// يُثبت بدلًا منه تخطي المشغول والحدود البحتة في InternalBarcodePolicyTests.
-/// نمط ProductBarcodeServiceTests: سياق جديد لكل عملية وبذر مرجعي عبر TestSeed.
+/// الترقية 26 — التوليد الداخلي بالتسلسل الشهري YYYYMMNNNNNN
+/// (clsInternalBarcodePolicy): 12 خانة رقمية دائمًا = YYYYMM بمعنى توقيت
+/// المتجر (لا UTC) + 6 خانات تسلسل تبدأ 000001 وتُصفَّر مع كل شهر. التخصيص
+/// ذرّي: قفل تطبيقي بمفتاح الشهر ('BarcodeNumber:YYYYMM') بمالك المعاملة +
+/// صف عدّاد لكل شهر (dbo.BarcodeNumberCounters) + دفعة SQL واحدة تجمع
+/// القراءة والبحث الحر وتحديث العدّاد، ثم إدراج الصف IsGenerated = 1 في
+/// المعاملة نفسها — تراجع الإدراج يتراجع معه العدّاد. المشغول بأي حالة
+/// (يدوي/معطَّل/إرثي) يُتخطى ولا يُساق عليه رمز، والنفاد عند 999999 خطأ
+/// صريح لا التفاف. نمط ProductBarcodeServiceTests: سياق جديد لكل عملية
+/// وبذر مرجعي عبر TestSeed.
 /// </summary>
 [Collection("database")]
 public class InternalBarcodeGenerationTests
@@ -63,8 +63,7 @@ public class InternalBarcodeGenerationTests
         return r.Data!;
     }
 
-    /// <summary>وحدة إدخال بديلة عبر مسار الإنتاج (AddProductUnitAsync —
-    /// المرحلة 7: بلا معامل سعر، سعر الوحدة مشتق من سعر الأساس).</summary>
+    /// <summary>وحدة إدخال بديلة عبر مسار الإنتاج (AddProductUnitAsync).</summary>
     private async Task<int> AddAltUnitAsync(TestSeed seed, string name, decimal factor)
     {
         await using var db = _fx.CreateContext();
@@ -74,21 +73,33 @@ public class InternalBarcodeGenerationTests
         return r.Data!;
     }
 
-    /// <summary>عدد صفوف باركود منتج (خارج سياق الخدمة).</summary>
-    private async Task<int> ProductBarcodeRowCountAsync(int productId)
+    /// <summary>فترة الشهر الحالية بمعنى المتجر (التوقيت المنشور للرَن +3
+    /// ثابت) — مصدرها نفس اشتقاق الإنتاج: ساعة SQL + GetStoreToday.
+    /// يُستخدم في اختبار الاشتقاق الحقيقي حصرًا؛ بقية الاختبارات تعزل
+    /// عدّاداتها بشهور اصطناعية (انظر NextSyntheticPeriod).</summary>
+    private static async Task<string> CurrentPeriodAsync(SaylDbContext db)
     {
-        await using var db = _fx.CreateContext();
-        return await db.ProductBarcodes.AsNoTracking()
-            .Where(b => b.ProductId == productId)
-            .CountAsync();
+        var clock = new clsStoreClockService(db);
+        DateTime nowUtc = await clock.GetUtcNowAsync(db);
+        DateOnly storeToday = clock.GetStoreToday(nowUtc);
+        return clsInternalBarcodePolicy.FormatPeriod(storeToday.Year, storeToday.Month);
     }
 
+    /// <summary>العزل: كل اختبار يستخدم سنة اصطناعية فريدة ثابتة (2001..2010)
+    /// عبر الحقن الاختباري periodDate المقرر في المولّد لهذا الغرض — بلا حالة
+    /// مشتركة بين الاختبارات فلا اعتماد على ترتيب الرَن ولا توازٍ. الأشهر
+    /// داخل مدى السياسة (2000..2099) ولا ينتجها التطبيق أصلًا فلا تتصادم
+    /// مع بيانات حقيقية. التاريخ الوسطي (15) يبتعد عن حواف الشهر.</summary>
+    private static DateOnly SynthDate((int Year, int Month) p) => new(p.Year, p.Month, 15);
+    private static string SynthPeriod((int Year, int Month) p) =>
+        clsInternalBarcodePolicy.FormatPeriod(p.Year, p.Month);
+
     private async Task<Result<int>> GenerateAsync(int productId, int unitId, int actorUserId,
-        int maxAttempts = 5, Func<long, long>? randomLongBelow = null)
+        int maxAttempts = 3, DateOnly? periodDate = null)
     {
         await using var db = _fx.CreateContext();
         return await new clsProductService(db).GenerateInternalBarcodeAsync(
-            productId, unitId, actorUserId, maxAttempts, randomLongBelow);
+            productId, unitId, actorUserId, maxAttempts, periodDate);
     }
 
     private async Task<Result<int>> AddBarcodeAsync(int productId, int unitId, string? code, int actorUserId)
@@ -107,722 +118,485 @@ public class InternalBarcodeGenerationTests
             .SingleAsync();
     }
 
-    /// <summary>شكل الرمز الداخلي الجديد: أرقام خالصة 4–8 خانات (سياسة
-    /// 4→8)، بلا أي حرف أو رمز — الأصفار البادئة محفوظة (نص لا رقم)،
-    /// والأرقام ASCII حصرًا (‎\d في .NET يطابق يونيكود أيضًا — الفحص هنا
-    /// مدى ASCII صريح) كي يقرأه أي ماسح Code128.</summary>
-    private static void AssertInternalShape(string code)
+    /// <summary>قيمة عدّاد فترة (0 إن غاب الصف).</summary>
+    private async Task<long> CounterValueAsync(string period)
     {
-        Assert.InRange(code.Length, 4, 8);
+        await using var db = _fx.CreateContext();
+        int v = await db.BarcodeNumberCounters.AsNoTracking()
+            .Where(c => c.Period == period)
+            .Select(c => c.LastNumber)
+            .FirstOrDefaultAsync();
+        return v;
+    }
+
+    /// <summary>ضبط عدّاد فترة على قيمة (اختبارات السقف) — كتابة مباشرة
+    /// خارج الخدمة بمحاكاة شهر شارف النفاد.</summary>
+    private async Task SetCounterAsync(string period, int value)
+    {
+        await using var db = _fx.CreateContext();
+        await db.Database.ExecuteSqlInterpolatedAsync($@"
+IF EXISTS (SELECT 1 FROM dbo.BarcodeNumberCounters WHERE Period = {period})
+    UPDATE dbo.BarcodeNumberCounters SET LastNumber = {value} WHERE Period = {period}
+ELSE
+    INSERT INTO dbo.BarcodeNumberCounters (Period, LastNumber) VALUES ({period}, {value})");
+    }
+
+    /// <summary>شكل الرمز الشهري: 12 خانة رقمية خالصة تبدأ بفترة الشهر —
+    /// الأصفار البادئة محفوظة (نص لا رقم) والأرقام ASCII حصرًا كي يقرأه
+    /// أي ماسح Code128.</summary>
+    private static void AssertMonthlyShape(string code, string period)
+    {
+        Assert.Equal(12, code.Length);
+        Assert.StartsWith(period, code, StringComparison.Ordinal);
         Assert.All(code, c => Assert.True(c is >= '0' and <= '9', $"غير ASCII رقمي: {c}"));
     }
 
-    // ═══ a) توليد على وحدة الأساس (الحالة الافتراضية): صف نشط + مرآة + شكل الرمز ═══
+    // ═══ a) أول تخصيص في شهر جديد يبدأ 000001 (عزلة بشهر اصطناعي) ═══
 
     [Fact]
-    public async Task Generate_OnBaseUnit_RowAdded_MirrorUpdated_CodeShape()
+    public async Task Generate_FirstAllocation_FreshMonth_StartsAt000001()
     {
-        var seed = await SeedAsync($"ib-a-{Guid.NewGuid():N}"[..12]);
+        var seed = await SeedAsync($"mb-a-{Guid.NewGuid():N}"[..12]);
         int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var synth = (Year: 2001, Month: 6);
+        string period = SynthPeriod(synth);
+        await using (var db = _fx.CreateContext())
+            Assert.Equal(0, await CounterValueAsync(period)); // شهر بكر: لا عدّاد
 
-        var r = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId);
+        var r = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(synth));
         Assert.True(r.IsSuccess, r.Message);
 
-        string code = "";
+        await using (var verify = _fx.CreateContext())
+        {
+            var row = await verify.ProductBarcodes.AsNoTracking()
+                .SingleAsync(b => b.ProductBarcodeId == r.Data);
+            AssertMonthlyShape(row.Barcode, period);
+            Assert.Equal(period + "000001", row.Barcode); // أول تخصيص = 000001
+            Assert.True(row.IsGenerated); // التصنيف المخزَّن لا شكل الرمز
+            Assert.True(row.IsActive);
+            Assert.Equal(1, await CounterValueAsync(period)); // العدّاد التزم
+        }
+
+        // المرآة الإرثية وُجهت للرمز الجديد (منتج بلا باركود سابق)
+        string barcode;
+        await using (var mirrorDb = _fx.CreateContext())
+            barcode = await mirrorDb.ProductBarcodes.AsNoTracking()
+                .Where(b => b.ProductBarcodeId == r.Data)
+                .Select(b => b.Barcode)
+                .SingleAsync();
+        Assert.Equal(await MirrorAsync(seed.ProductId), barcode);
+    }
+
+    // ═══ a2) الفترة مشتقة من توقيت المتجر المحلي لا UTC (بلا حقن) ═══
+
+    [Fact]
+    public async Task Generate_PeriodDerivedFromStoreClock_NoInjection()
+    {
+        var seed = await SeedAsync($"mb-a2-{Guid.NewGuid():N}"[..12]);
+        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+
         await using (var db = _fx.CreateContext())
         {
+            string period = await CurrentPeriodAsync(db);
+            long before = await CounterValueAsync(period);
+
+            var r = await new clsProductService(db).GenerateInternalBarcodeAsync(
+                seed.ProductId, baseUnit, seed.UserId); // الإنتاج: periodDate=null
+            Assert.True(r.IsSuccess, r.Message);
+
             var row = await db.ProductBarcodes.AsNoTracking()
-                .SingleAsync(b => b.ProductBarcodeId == r.Data!);
-            Assert.Equal(seed.ProductId, row.ProductId);
-            Assert.Equal(baseUnit, row.ProductUnitId);
-            Assert.True(row.IsActive); // IsActive=1 في القاعدة
-            code = row.Barcode;
+                .SingleAsync(b => b.ProductBarcodeId == r.Data);
+            AssertMonthlyShape(row.Barcode, period); // فترة يوم المتجر الحقيقي
+            Assert.True(row.IsGenerated);
+            // العدّاد تقدّم +1 من أي قيمة كانت (عزلًا عن ترتيب الرَن)
+            Assert.Equal(before + 1, await CounterValueAsync(period));
         }
-
-        // الشكل: أرقام خالصة 4–8 خانات (السياسة الجديدة — أول توليد على قاعدة
-        // شبه فارغة يقع في طبقة 4) ويقرأه أي ماسح Code128
-        AssertInternalShape(code);
-        Assert.Equal(4, code.Length); // أول رمز في مساحة شبه فارغة = 4 خانات
-
-        // السرد عبر الخدمة: الوحدة محمَّلة والأساس
-        await using (var db = _fx.CreateContext())
-        {
-            var list = await new clsProductService(db).GetProductBarcodesAsync(seed.ProductId);
-            Assert.True(list.IsSuccess, list.Message);
-            var dto = Assert.Single(list.Data!);
-            Assert.True(dto.IsActive);
-            Assert.Equal(baseUnit, dto.ProductUnitId);
-            Assert.True(dto.UnitIsBase);
-            Assert.Equal(code, dto.Barcode);
-        }
-
-        // المرآة: المنتج المبذور بلا باركود — التوليد الأول يكتبها
-        Assert.Equal(code, await MirrorAsync(seed.ProductId));
     }
 
-    // ═══ b) توليد على وحدة بديلة: الصف مرتبط بذلك الوحدة لا بالأساس ═══
+    // ═══ b) التخصيصات تتصاعد: 000001 ثم 000002 — تسلسل واحد بين المنتجات ═══
 
     [Fact]
-    public async Task Generate_OnAlternativeUnit_LinkedToThatUnit()
+    public async Task Generate_SequenceIncrements_AndSharedAcrossProducts()
     {
-        var seed = await SeedAsync($"ib-b-{Guid.NewGuid():N}"[..12]);
-        int cartonUnit = await AddAltUnitAsync(seed, "كرتون-ib-b", 12m);
-
-        var r = await GenerateAsync(seed.ProductId, cartonUnit, seed.UserId);
-        Assert.True(r.IsSuccess, r.Message);
-
-        await using var db = _fx.CreateContext();
-        var row = await db.ProductBarcodes.AsNoTracking()
-            .SingleAsync(b => b.ProductBarcodeId == r.Data!);
-        Assert.Equal(cartonUnit, row.ProductUnitId);
-        Assert.True(row.IsActive);
-
-        // المرآة: هذا الصف هو الوحيد النشط للمنتج فتنتقل إليها بقاعدتها العادية
-        Assert.Equal(row.Barcode, await MirrorAsync(seed.ProductId));
-    }
-
-    // ═══ c) توليدان على نفس المنتج+الوحدة: رمزان مختلفان وصفان ═══
-
-    [Fact]
-    public async Task Generate_TwiceSameUnit_TwoDistinctCodes_TwoRows()
-    {
-        var seed = await SeedAsync($"ib-c-{Guid.NewGuid():N}"[..12]);
+        var seed = await SeedAsync($"mb-b-{Guid.NewGuid():N}"[..12]);
         int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        int other = await CreateProductAsync(seed, $"mb-b2-{Guid.NewGuid():N}"[..20]);
+        int otherBase = await BaseUnitIdAsync(other);
+        var synth = (Year: 2002, Month: 6);
+        string period = SynthPeriod(synth);
 
-        var r1 = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId);
-        var r2 = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId);
+        var r1 = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(synth));
+        var r2 = await GenerateAsync(other, otherBase, seed.UserId,
+            periodDate: SynthDate(synth)); // منتج آخر نفس الشهر
         Assert.True(r1.IsSuccess, r1.Message);
         Assert.True(r2.IsSuccess, r2.Message);
-        Assert.NotEqual(r1.Data, r2.Data); // صفان مختلفان
 
-        await using var db = _fx.CreateContext();
-        var rows = await db.ProductBarcodes.AsNoTracking()
-            .Where(b => b.ProductId == seed.ProductId)
-            .OrderBy(b => b.ProductBarcodeId)
-            .ToListAsync();
-        Assert.Equal(2, rows.Count);
-        Assert.NotEqual(rows[0].Barcode, rows[1].Barcode); // رمزان مختلفان
-        Assert.All(rows, b => Assert.True(b.IsActive));
-        AssertInternalShape(rows[0].Barcode);
-        AssertInternalShape(rows[1].Barcode);
+        await using var verify = _fx.CreateContext();
+        string c1 = (await verify.ProductBarcodes.AsNoTracking()
+            .SingleAsync(b => b.ProductBarcodeId == r1.Data)).Barcode;
+        string c2 = (await verify.ProductBarcodes.AsNoTracking()
+            .SingleAsync(b => b.ProductBarcodeId == r2.Data)).Barcode;
+
+        Assert.Equal(period + "000001", c1);
+        Assert.Equal(period + "000002", c2); // تسلسل واحد للقاعدة كلها (لا لكل منتج)
+        Assert.Equal(2, await CounterValueAsync(period));
     }
 
-    // ═══ d) تخطي المشغول: المسار المُوجَّه (حقن بداية/خطوة) يمر على رمز مسجَّل
-    // فيتخطاه للمرشَّح التالي — لا رمز قائم يُعاد، والصف النهائي بالرمز الحر ═══
+    // ═══ c) تحوّل الشهر: عدّاد مستقل — الشهر الجديد يبدأ 000001 ═══
 
     [Fact]
-    public async Task OccupiedCandidate_IsSkipped_NextCandidateWins()
+    public async Task Generate_MonthTransition_IndependentCounters_NewMonthStartsAt000001()
     {
-        var seed = await SeedAsync($"ib-d-{Guid.NewGuid():N}"[..12]);
+        var seed = await SeedAsync($"mb-c-{Guid.NewGuid():N}"[..12]);
         int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var monthA = (Year: 2003, Month: 1);
+        // الشهر التالي لتقويم الفترة A (حتى ديسمبر يلتف ليناير بسنة جديدة)
+        int nextYear = monthA.Month == 12 ? monthA.Year + 1 : monthA.Year;
+        int nextMonth = monthA.Month == 12 ? 1 : monthA.Month + 1;
+        var monthB = (nextYear, nextMonth);
 
-        // رمز 4-خانات حر الآن (من مساحة التوليد نفسها) يُسجَّل يدويًا كي لا
-        // يتصادم الاختبار مع تاريخ القاعدة المشتركة (رموز مولَّدة سابقًا)
-        int registeredIndex;
-        string registered;
-        await using (var find = _fx.CreateContext())
+        // شهر A: تخصيصان (000001، 000002)
+        Assert.True((await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(monthA))).IsSuccess);
+        Assert.True((await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(monthA))).IsSuccess);
+
+        // شهر B: يبدأ من 000001 لا 000003
+        var next = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(monthB));
+        Assert.True(next.IsSuccess, next.Message);
+
+        await using var verify = _fx.CreateContext();
+        string periodB = SynthPeriod(monthB);
+        var row = await verify.ProductBarcodes.AsNoTracking()
+            .SingleAsync(b => b.ProductBarcodeId == next.Data);
+        AssertMonthlyShape(row.Barcode, periodB);
+        Assert.Equal(periodB + "000001", row.Barcode); // تصفير شهري لا استمرار
+        Assert.Equal(1, await CounterValueAsync(periodB)); // عدّاد مستقل
+
+        // وشهر A لم يُلمس
+        Assert.Equal(2, await CounterValueAsync(SynthPeriod(monthA)));
+    }
+
+    // ═══ d) اليدوي المطابق للصيغة يبقى يدويًا ويُتخطى — لا يُساق عليه رمز ═══
+
+    [Fact]
+    public async Task ExternalTwelveDigitMatchingMonthlyShape_StaysExternal_AndIsSkipped()
+    {
+        var seed = await SeedAsync($"mb-d-{Guid.NewGuid():N}"[..12]);
+        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var synth = (Year: 2004, Month: 6);
+        string period = SynthPeriod(synth);
+
+        // يدوي 12 خانة بالصيغة الشهرية نفسها (أول تخصيص متوقع) — إدخال بشر
+        await using (var db = _fx.CreateContext())
         {
-            var taken4 = await find.ProductBarcodes.AsNoTracking()
-                .Where(b => b.Barcode.Length == 4)
-                .Select(b => b.Barcode)
-                .ToListAsync();
-            registeredIndex = Enumerable.Range(0, 10_000)
-                .First(i => !taken4.Contains(i.ToString("D4")));
-            registered = registeredIndex.ToString("D4");
+            var add = await new clsProductService(db).AddProductBarcodeAsync(
+                seed.ProductId, baseUnit, period + "000001", seed.UserId);
+            Assert.True(add.IsSuccess, add.Message);
+
+            var row = await db.ProductBarcodes.AsNoTracking()
+                .SingleAsync(b => b.ProductBarcodeId == add.Data);
+            Assert.False(row.IsGenerated); // التصنيف من الإدخال لا من الشكل
         }
-        var pre = await AddBarcodeAsync(seed.ProductId, baseUnit, registered, seed.UserId);
-        Assert.True(pre.IsSuccess, pre.Message);
-        Assert.Equal(1, await ProductBarcodeRowCountAsync(seed.ProductId));
 
-        // حقن: بداية عند فهرس الرمز المسجَّل وخطوة 3 (فردية وغير مضروبة في 5 =
-        // أولية مشتركة مع 10^4) — المرشَّح الأول هو المسجَّل نفسه (محجوب)
+        // التوليد يتخطى القيمة اليدوية المشغولة — يأخذ 000002
+        var gen = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(synth));
+        Assert.True(gen.IsSuccess, gen.Message);
+        await using (var verify = _fx.CreateContext())
+        {
+            var row = await verify.ProductBarcodes.AsNoTracking()
+                .SingleAsync(b => b.ProductBarcodeId == gen.Data);
+            Assert.Equal(period + "000002", row.Barcode);
+            Assert.True(row.IsGenerated);
+            Assert.Equal(2, await CounterValueAsync(period));
+        }
+    }
+
+    // ═══ e) النفاد: عدّاد على السقف = خطأ صريح — لا التفاف ولا استهلاك ═══
+
+    [Fact]
+    public async Task Generate_MonthExhausted_ExplicitError_NoWraparound_CounterUnconsumed()
+    {
+        var seed = await SeedAsync($"mb-e-{Guid.NewGuid():N}"[..12]);
+        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var synth = (Year: 2005, Month: 6);
+        string period = SynthPeriod(synth);
+        // النفاد الحقيقي: 999999 مشغول فعليًا (رمز يدوي بطبيعة الشهر) + العدّاد
+        // على السقف — الاصطناعي الخالص (عدّاد بلا إشغال) يخصص 999999 بحق
+        await using (var db = _fx.CreateContext())
+        {
+            var occ = await new clsProductService(db).AddProductBarcodeAsync(
+                seed.ProductId, baseUnit, period + "999999", seed.UserId);
+            Assert.True(occ.IsSuccess, occ.Message);
+        }
+        await SetCounterAsync(period, (int)clsInternalBarcodePolicy.MaxSequence); // السقف
+
         var r = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
-            randomLongBelow: max => max switch
-            {
-                10_000 => registeredIndex, // البداية: فهرس المسجَّل في طبقة 4
-                _ => 2L                    // الخطوة الفعلية: 2+1 = 3
-            });
+            periodDate: SynthDate(synth));
+        Assert.False(r.IsSuccess);
+        Assert.Contains("999999", r.Message); // رسالة السقف الصريحة
 
+        // لا التفاف: لا صف باركود مولَّد جديد، والعدّاد كما هو
+        await using var verify = _fx.CreateContext();
+        Assert.Equal(clsInternalBarcodePolicy.MaxSequence, await CounterValueAsync(period));
+        Assert.Equal(0, await verify.ProductBarcodes.AsNoTracking()
+            .CountAsync(b => b.ProductId == seed.ProductId && b.IsGenerated));
+    }
+
+    // ═══ f) قرب السقف: تخصيص فوق 999997 يعمل — والسقف قيد محرك 999999 ═══
+
+    [Fact]
+    public async Task Generate_NearCapacity_AllocatesUpToMax()
+    {
+        var seed = await SeedAsync($"mb-f-{Guid.NewGuid():N}"[..12]);
+        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var synth = (Year: 2006, Month: 6);
+        string period = SynthPeriod(synth);
+
+        await SetCounterAsync(period, 999_997);
+
+        var r = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(synth));
         Assert.True(r.IsSuccess, r.Message);
 
-        await using var db = _fx.CreateContext();
-        var rows = await db.ProductBarcodes.AsNoTracking()
-            .Where(b => b.ProductId == seed.ProductId)
-            .ToListAsync();
-        Assert.Equal(2, rows.Count); // المسجَّل + المولَّد فقط
-
-        // المسجَّل كما هو نشطًا يدويًا (لم يُمسّ) — والمولَّد صف واحد
-        // بغير رمز المسجَّل: المرشَّح الأول المحجوب تُخطّي للمرشَّح التالي
-        Assert.Contains(rows, b => b.Barcode == registered && b.IsActive && !b.IsGenerated);
-        var generated = Assert.Single(rows, b => b.IsGenerated);
-        Assert.NotEqual(registered, generated.Barcode); // لم يُعَد الرمز المشغول
-        AssertInternalShape(generated.Barcode);
-        Assert.Equal(4, generated.Barcode.Length); // نفس طبقة المسار المحقون
-        Assert.True(generated.IsActive);
-
-        // الأصفار البادئة محفوظة حرفيًا في القاعدة (نص NVARCHAR لا رقم)
-        if (generated.Barcode.StartsWith('0'))
-            Assert.Equal('0', generated.Barcode[0]);
+        await using var verify = _fx.CreateContext();
+        var row = await verify.ProductBarcodes.AsNoTracking()
+            .SingleAsync(b => b.ProductBarcodeId == r.Data);
+        Assert.Equal(period + "999998", row.Barcode);
+        Assert.Equal(999_998, await CounterValueAsync(period));
     }
 
-    // ═══ e) المشغول على منتج آخر يُحجب أيضًا: رمز نشط لدى منتج ثانٍ لا يظهر
-    // كتوليد جديد — والصفوف الجديدة صفر عند تعذر كل المسار... لا يمكن اجبار
-    // استنفاد المسار كله على نطاق واقعي (1000 مرشَّحًا مشغولًا)، فيُثبت هنا
-    // أن الرمز المسجَّل لدى الغير لا يُعاد إطلاقًا عبر 30 توليدًا متتاليًا ═══
+    // ═══ g) التزامن: 8 تخصيصات متوازية — أرقام مميزة متتالية 1..8 ═══
 
     [Fact]
-    public async Task ExistingCode_OnAnotherProduct_NeverReturned_30Generations()
+    public async Task ConcurrentGeneration_EightTerminals_DistinctSequentialCodes()
     {
-        var seed = await SeedAsync($"ib-e-{Guid.NewGuid():N}"[..12]);
-        int p2 = await CreateProductAsync(seed, "منتج-ib-e-ثانٍ");
-        int base2 = await BaseUnitIdAsync(p2);
+        var seed = await SeedAsync($"mb-g-{Guid.NewGuid():N}"[..12]);
         int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var synth = (Year: 2007, Month: 6);
+        string period = SynthPeriod(synth);
+        var synthDate = SynthDate(synth);
 
-        // رمز 4-خانات حر يسجَّل على المنتج الثاني (خارج مساحة هذا الاختبار)
-        string code;
-        await using (var find = _fx.CreateContext())
+        // 8 طرفيات حقيقية: سياق وخدمة ومعاملة مستقلة لكل واحدة — القفل
+        // التطبيقي على فترة الشهر هو من يُتسلسلها (لا أقفال تطبيق)
+        var tasks = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
         {
-            var taken4 = await find.ProductBarcodes.AsNoTracking()
-                .Where(b => b.Barcode.Length == 4)
-                .Select(b => b.Barcode)
-                .ToListAsync();
-            code = Enumerable.Range(0, 10_000)
-                .Select(i => i.ToString("D4"))
-                .First(v => !taken4.Contains(v));
-        }
-        var pre = await AddBarcodeAsync(p2, base2, code, seed.UserId);
-        Assert.True(pre.IsSuccess, pre.Message);
-
-        // 30 توليدًا متتاليًا على المنتج الأول (RNG التشفيري الافتراضي) —
-        // لا واحد منها يُعيد الرمز المسجَّل لدى الغير، وكلها 4-خانات فريدة
-        var generated = new List<string>(30);
-        for (int i = 0; i < 30; i++)
-        {
-            var r = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId);
-            Assert.True(r.IsSuccess, $"توليد {i}: {r.Message}");
             await using var db = _fx.CreateContext();
-            var row = await db.ProductBarcodes.AsNoTracking()
-                .SingleAsync(b => b.ProductBarcodeId == r.Data!);
-            Assert.NotEqual(code, row.Barcode); // رمز الغير لا يُعاد أبدًا
-            AssertInternalShape(row.Barcode);
-            Assert.Equal(4, row.Barcode.Length);
-            Assert.True(row.IsGenerated); // موسوم حجزًا دائمًا
-            generated.Add(row.Barcode);
-        }
-        Assert.Equal(30, generated.Distinct().Count()); // بلا تكرار إطلاقًا
-    }
+            return await new clsProductService(db).GenerateInternalBarcodeAsync(
+                seed.ProductId, baseUnit, seed.UserId,
+                periodDate: synthDate);
+        })).ToArray();
+        var results = await Task.WhenAll(tasks);
 
-    // ═══ f) توليد متوازٍ (خدمتان على سياقين — نمط PaymentConcurrencyTests):
-    // كلاهما ينجح برمزين مختلفين وصفان بالضبط — التصادم النادر يُعاد داخليًا،
-    // وقتل التعادل 1205 بين المحاولتين يُعاد كذلك (لا فشل كاذب أمام المستخدم) ═══
-
-    [Fact]
-    public async Task ConcurrentGenerate_SameProductUnit_BothOk_DistinctCodes()
-    {
-        var seed = await SeedAsync($"ib-f-{Guid.NewGuid():N}"[..12]);
-        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
-
-        await using var db1 = _fx.CreateContext();
-        await using var db2 = _fx.CreateContext();
-        var svc1 = new clsProductService(db1);
-        var svc2 = new clsProductService(db2);
-
-        var results = await Task.WhenAll(
-            svc1.GenerateInternalBarcodeAsync(seed.ProductId, baseUnit, seed.UserId),
-            svc2.GenerateInternalBarcodeAsync(seed.ProductId, baseUnit, seed.UserId));
-
-        // كلاهما نجح (التصادم الفريد إن حدث أعاد المحاولة داخليًا)
         Assert.All(results, r => Assert.True(r.IsSuccess, r.Message));
-        Assert.NotEqual(results[0].Data, results[1].Data); // صفان مختلفان
+        Assert.Equal(8, results.Select(r => r.Data).Distinct().Count());
 
-        await using var db = _fx.CreateContext();
-        var rows = await db.ProductBarcodes.AsNoTracking()
-            .Where(b => b.ProductId == seed.ProductId)
-            .ToListAsync();
-        Assert.Equal(2, rows.Count);
-        Assert.NotEqual(rows[0].Barcode, rows[1].Barcode);
-        Assert.All(rows, b => Assert.True(b.IsActive));
+        await using var verify = _fx.CreateContext();
+        var codes = await verify.ProductBarcodes.AsNoTracking()
+            .Where(b => b.ProductId == seed.ProductId && b.IsGenerated)
+            .Select(b => b.Barcode).ToListAsync();
+        Assert.Equal(8, codes.Count);
+        Assert.Equal(8, codes.Distinct().Count());
+        // المجموعة الفعلية = تسلسلات الشهر 1..8 بلا فجوات ولا تكرار
+        var expected = Enumerable.Range(1, 8)
+            .Select(i => period + i.ToString("000000", CultureInfo.InvariantCulture)).ToHashSet();
+        Assert.True(expected.SetEquals(codes));
+        Assert.Equal(8, await CounterValueAsync(period));
     }
 
-    // ═══ g) التوليد لا يكتب فوق رمز قائم: باركود خارجي سابق يبقى كاملًا
-    // (نفس المعرف والرمز والنشط) ويُضاف صف جديد بجانبه ═══
+    // ═══ h) أول تخصيص للشهر بتزامن: صف العدّاد يُنشأ مرة واحدة تحت القفل ═══
 
     [Fact]
-    public async Task Generate_NeverTouchesExistingBarcode_OldRowIntact()
+    public async Task ConcurrentFirstUseOfMonth_CounterRowCreatedOnce_NoRace()
     {
-        var seed = await SeedAsync($"ib-g-{Guid.NewGuid():N}"[..12]);
+        var seed = await SeedAsync($"mb-h-{Guid.NewGuid():N}"[..12]);
         int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var synth = (Year: 2008, Month: 6);
+        string period = SynthPeriod(synth);
+        var synthDate = SynthDate(synth);
 
-        // باركود خارجي (مصنعي) عبر مسار الإضافة
-        const string external = "6280000000017";
-        var ext = await AddBarcodeAsync(seed.ProductId, baseUnit, external, seed.UserId);
-        Assert.True(ext.IsSuccess, ext.Message);
+        // شهر بكر فعليًا: بلا حذف ولا تلوث — كل الثمانية على «أول شهر»
+        await using (var db = _fx.CreateContext())
+            Assert.Equal(0, await CounterValueAsync(period));
 
-        var gen = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId);
-        Assert.True(gen.IsSuccess, gen.Message);
+        var tasks = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+        {
+            await using var db = _fx.CreateContext();
+            return await new clsProductService(db).GenerateInternalBarcodeAsync(
+                seed.ProductId, baseUnit, seed.UserId,
+                periodDate: synthDate);
+        })).ToArray();
+        var results = await Task.WhenAll(tasks);
 
-        await using var db = _fx.CreateContext();
-        var rows = await db.ProductBarcodes.AsNoTracking()
-            .OrderBy(b => b.ProductBarcodeId)
-            .Where(b => b.ProductId == seed.ProductId)
-            .ToListAsync();
-        Assert.Equal(2, rows.Count);
-
-        // الصف القديم كما هو تمامًا: نفس المعرف والرمز وما زال نشطًا
-        var old = Assert.Single(rows, b => b.ProductBarcodeId == ext.Data!);
-        Assert.Equal(external, old.Barcode);
-        Assert.True(old.IsActive);
-
-        // الصف الجديد بجانبه بلا مساس بالقديم
-        var fresh = Assert.Single(rows, b => b.ProductBarcodeId == gen.Data!);
-        Assert.NotEqual(external, fresh.Barcode);
-        AssertInternalShape(fresh.Barcode);
-        Assert.True(fresh.IsActive);
-
-        // المرآة بقاعدتها العادية: أدنى صف نشط (الخارجي الأقدم)
-        Assert.Equal(external, await MirrorAsync(seed.ProductId));
+        Assert.All(results, r => Assert.True(r.IsSuccess, r.Message));
+        await using var verify = _fx.CreateContext();
+        Assert.Equal(8, await CounterValueAsync(period)); // 8 أرقام مخصَّصة لا فاقد
+        Assert.Equal(8, await verify.ProductBarcodes.AsNoTracking()
+            .CountAsync(b => b.ProductId == seed.ProductId && b.IsGenerated));
     }
 
-    // ═══ h) أهداف غير صالحة: منتج غير موجود / وحدة منتج آخر / وحدة معطَّلة ═══
+    // ═══ i) الحجز الدائم: التعطيل لا يحرر الرقم — وإعادة التفعيل بقيمته نفسها ═══
+
+    [Fact]
+    public async Task Deactivate_DoesNotReleaseNumber_ReactivateKeepsSameValue()
+    {
+        var seed = await SeedAsync($"mb-i-{Guid.NewGuid():N}"[..12]);
+        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var synth = (Year: 2009, Month: 6);
+        string period = SynthPeriod(synth);
+
+        var gen = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(synth));
+        Assert.True(gen.IsSuccess, gen.Message);
+        int rowId = gen.Data!;
+
+        await using (var db = _fx.CreateContext())
+        {
+            var svc = new clsProductService(db);
+            Assert.True((await svc.SetProductBarcodeActiveAsync(rowId, false, seed.UserId)).IsSuccess);
+            // التفعيل من جديد يعيد القيمة الأصلية نفسها (القيمة لا تُلمَس أصلًا)
+            var re = await svc.SetProductBarcodeActiveAsync(rowId, true, seed.UserId);
+            Assert.True(re.IsSuccess, re.Message);
+        }
+
+        await using (var verify = _fx.CreateContext())
+        {
+            var row = await verify.ProductBarcodes.AsNoTracking()
+                .SingleAsync(b => b.ProductBarcodeId == rowId);
+            Assert.True(row.IsActive);
+            Assert.Equal(period + "000001", row.Barcode); // القيمة كما وُلدت
+        }
+
+        // وتوليد جديد يأخذ التسلسل التالي — الرقم المعطل لا يُعاد أبدًا
+        var gen2 = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(synth));
+        Assert.True(gen2.IsSuccess, gen2.Message);
+        Assert.NotEqual(rowId, gen2.Data);
+        await using var final = _fx.CreateContext();
+        Assert.Equal(period + "000002",
+            (await final.ProductBarcodes.AsNoTracking()
+                .SingleAsync(b => b.ProductBarcodeId == gen2.Data)).Barcode);
+    }
+
+    // ═══ j) بوابات الدخول: منتج مفقود/وحدة أجنبية/وحدة معطَّلة/صلاحية ═══
 
     [Fact]
     public async Task InvalidTargets_MissingProduct_ForeignUnit_InactiveUnit()
     {
-        var seed = await SeedAsync($"ib-h-{Guid.NewGuid():N}"[..12]);
+        var seed = await SeedAsync($"mb-j-{Guid.NewGuid():N}"[..12]);
         int baseUnit = await BaseUnitIdAsync(seed.ProductId);
 
-        // منتج غير موجود → رفض
-        var missing = await GenerateAsync(999999, baseUnit, seed.UserId);
-        Assert.False(missing.IsSuccess);
-        Assert.Equal("المنتج غير موجود.", missing.Message);
-
-        // وحدة منتج آخر → رفض الارتباط برسالة الإضافة نفسها
-        int p2 = await CreateProductAsync(seed, "منتج-ib-h-ثانٍ");
-        int base2 = await BaseUnitIdAsync(p2);
-        var foreign = await GenerateAsync(seed.ProductId, base2, seed.UserId);
-        Assert.False(foreign.IsSuccess);
-        Assert.Equal("الوحدة لا تنتمي لهذا المنتج.", foreign.Message);
-
-        // وحدة تُعطَّل ثم يُطلب لها توليد → رفض برسالة الوحدة المعطَّلة
-        int altUnit = await AddAltUnitAsync(seed, "علبة-ib-h", 6m);
+        int deadUnit = await AddAltUnitAsync(seed, "ميت", 2m);
         await using (var db = _fx.CreateContext())
-        {
-            var deact = await new clsProductService(db).DeactivateProductUnitAsync(altUnit, seed.UserId);
-            Assert.True(deact.IsSuccess, deact.Message);
-        }
-        var inactive = await GenerateAsync(seed.ProductId, altUnit, seed.UserId);
-        Assert.False(inactive.IsSuccess);
-        Assert.Equal("وحدة الباركود معطَّلة.", inactive.Message);
+            await db.ProductUnits.Where(u => u.ProductUnitId == deadUnit)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsActive, false));
 
-        // لا صف أُضيف لأي من المحاولات الثلاث
-        Assert.Equal(0, await ProductBarcodeRowCountAsync(seed.ProductId));
-        Assert.Equal(0, await ProductBarcodeRowCountAsync(p2));
-    }
+        Assert.False((await GenerateAsync(99999999, baseUnit, seed.UserId)).IsSuccess); // منتج مفقود
+        Assert.False((await GenerateAsync(seed.ProductId, 99999999, seed.UserId)).IsSuccess); // وحدة أجنبية
+        Assert.False((await GenerateAsync(seed.ProductId, deadUnit, seed.UserId)).IsSuccess); // وحدة معطَّلة
 
-    // ═══ i) بوابة الصلاحية: دور بلا بت شاشة المنتجات → رفض + تدقيق رفض ═══
-
-    [Fact]
-    public async Task AuthGate_RoleWithoutProductsPermission_Fail_RejectionAudited()
-    {
-        var seed = await SeedAsync($"ib-i-{Guid.NewGuid():N}"[..12]);
-        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
-
-        // مستخدم بدور يملك بت فواتير البيع حصرًا — لا بت المنتجات
-        int actorId;
+        // صلاحية: مستخدم بدور بلا بت المنتجات مرفوض مع تدقيق الرفض
         await using (var db = _fx.CreateContext())
         {
             var role = await TestSeed.GetOrCreateRoleAsync(db, Common.Utils.AppPermissions.SalesInvoices);
             var user = new Sayl.Core.Models.User
             {
-                Username = $"user-ib-i-{Guid.NewGuid():N}"[..40],
+                Username = $"user-mb-j-{Guid.NewGuid():N}"[..40],
                 PasswordHash = "x",
                 Role = role,
                 IsActive = true
             };
             db.Users.Add(user);
             await db.SaveChangesAsync();
-            actorId = user.UserId;
+            Assert.False((await new clsProductService(db).GenerateInternalBarcodeAsync(
+                seed.ProductId, baseUnit, user.UserId)).IsSuccess);
         }
 
-        var r = await GenerateAsync(seed.ProductId, baseUnit, actorId);
-        Assert.False(r.IsSuccess);
-        Assert.Contains("صلاحية", r.Message);
-
-        // تدقيق الرفض كُتب بالفاعل الصحيح (اتصال مستقل ينجو من أي تراجع)
+        // ولا أثر جانبي: لا صف باركود للمنتج أصلًا (البوابات قبل أي تخصيص)
         await using var verify = _fx.CreateContext();
-        var log = await verify.SystemLogs.AsNoTracking()
-            .Where(l => l.Action == "ProductOpDenied" && l.UserId == actorId)
-            .ToListAsync();
-        Assert.Single(log);
-        Assert.Contains("توليد باركود", log[0].Details);
-
-        // صفر صفوف: الرفض يسبق أي إدراج
-        Assert.Equal(0, await ProductBarcodeRowCountAsync(seed.ProductId));
+        Assert.Equal(0, await verify.ProductBarcodes.AsNoTracking()
+            .CountAsync(b => b.ProductId == seed.ProductId));
     }
 
-    // ═══ j) التوليد على وحدة بديلة بوجود باركود قائم على الأساس: المرآة لا تتحرك
-    // (الصف الجديد أعلى معرفًا — القاعدة أدنى صف نشط حصرًا لا «آخر مولَّد») ═══
-
-    [Fact]
-    public async Task Generate_OnAltUnit_ExistingBaseBarcode_MirrorUnchanged()
-    {
-        var seed = await SeedAsync($"ib-j-{Guid.NewGuid():N}"[..12]);
-        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
-
-        // باركود خارجي على الأساس أولًا — هو أدنى صف نشط فالمرآة له
-        const string external = "6380000000015";
-        var ext = await AddBarcodeAsync(seed.ProductId, baseUnit, external, seed.UserId);
-        Assert.True(ext.IsSuccess, ext.Message);
-        Assert.Equal(external, await MirrorAsync(seed.ProductId));
-
-        // توليد على وحدة بديلة (معرف أعلى من الصف القائم) — لا يجوز أن تسحب المرآة
-        int altUnit = await AddAltUnitAsync(seed, "علبة-ib-j", 6m);
-        var gen = await GenerateAsync(seed.ProductId, altUnit, seed.UserId);
-        Assert.True(gen.IsSuccess, gen.Message);
-
-        // المرآة باقية على الباركود الخارجي رغم نجاح التوليد على البديلة
-        Assert.Equal(external, await MirrorAsync(seed.ProductId));
-
-        await using var db = _fx.CreateContext();
-        var rows = await db.ProductBarcodes.AsNoTracking()
-            .Where(b => b.ProductId == seed.ProductId)
-            .ToListAsync();
-        Assert.Equal(2, rows.Count);
-        Assert.All(rows, b => Assert.True(b.IsActive));
-        Assert.Contains(rows, b => b.Barcode == external);
-        Assert.Contains(rows, b => b.ProductBarcodeId == gen.Data!);
-    }
-
-    // ═══ k) الثوابت الرقمية محايدة الثقافة: حتى على ثقافة عربية (أرقام هندية
-    // + تقويم هجري) يبقى تنسيق المرشَّح أرقام ASCII بالطول المضبوط وبأصفاره
-    // البادئة — الماسح لا يقرأ إلا ذلك ═══
-
-    [Fact]
-    public void CandidateFormatting_InvariantUnderArabicCulture()
-    {
-        var original = CultureInfo.CurrentCulture;
-        try
-        {
-            CultureInfo.CurrentCulture = new CultureInfo("ar-SA");
-            // مرشَّح 4-خانات بأصفار بادئة: الأصفار جزء من الرمز ولا تُهدم
-            Assert.Equal("0042", clsInternalBarcodePolicy.NextCandidate(42, 1, 0, 4));
-            // وطول 8 كاملًا بلا انحراف تنسيقي
-            Assert.Equal("00000042", clsInternalBarcodePolicy.NextCandidate(42, 1, 0, 8));
-            Assert.All(
-                new[] { clsInternalBarcodePolicy.NextCandidate(42, 3, 1, 4),
-                        clsInternalBarcodePolicy.NextCandidate(9_999, 1, 0, 4) },
-                AssertInternalShape);
-        }
-        finally
-        {
-            CultureInfo.CurrentCulture = original;
-        }
-    }
-
-    // ═══ l) الحجز الدائم: تعطيل الباركود المولَّد ثم طلب حذفه → رفض صريح،
-    // والرمز باقٍ مشغولًا ولا يعود في أي توليد لاحق ═══
-
-    [Fact]
-    public async Task GeneratedCode_IsPermanent_DeactivateDeleteRefused_NeverReused()
-    {
-        var seed = await SeedAsync($"ib-l-{Guid.NewGuid():N}"[..12]);
-        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
-
-        var gen = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId);
-        Assert.True(gen.IsSuccess, gen.Message);
-        string code;
-        await using (var db = _fx.CreateContext())
-        {
-            var row = await db.ProductBarcodes.AsNoTracking()
-                .SingleAsync(b => b.ProductBarcodeId == gen.Data!);
-            code = row.Barcode;
-            Assert.True(row.IsGenerated);
-
-            // تعطيل مسموح — الحجز باقٍ
-            var deact = await new clsProductService(db).SetProductBarcodeActiveAsync(gen.Data!, false, seed.UserId);
-            Assert.True(deact.IsSuccess, deact.Message);
-        }
-
-        // الحذف مرفوض برسالة صريحة (المولَّد لا يُحذف ولو معطَّلًا)
-        string deleteMsg;
-        await using (var db = _fx.CreateContext())
-        {
-            var del = await new clsProductService(db).DeleteProductBarcodeAsync(gen.Data!, seed.UserId);
-            Assert.False(del.IsSuccess);
-            deleteMsg = del.Message;
-        }
-        Assert.Contains("لا يُحذف", deleteMsg);
-
-        // الصف باقٍ في القاعدة (الحجز المادي لم يمس) والمساحة لا تُفرد
-        await using (var verify = _fx.CreateContext())
-        {
-            var still = await verify.ProductBarcodes.AsNoTracking()
-                .SingleAsync(b => b.ProductBarcodeId == gen.Data!);
-            Assert.Equal(code, still.Barcode);
-            Assert.True(still.IsGenerated);
-        }
-
-        // 30 توليدًا لاحقًا لا يُعيد الرمز المحجوز إطلاقًا
-        for (int i = 0; i < 30; i++)
-        {
-            var r = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId);
-            Assert.True(r.IsSuccess, $"توليد {i}: {r.Message}");
-            await using var db = _fx.CreateContext();
-            var row = await db.ProductBarcodes.AsNoTracking()
-                .SingleAsync(b => b.ProductBarcodeId == r.Data!);
-            Assert.NotEqual(code, row.Barcode);
-        }
-    }
-
-    // ═══ m) تعطيل المنتج كله لا يُفرح رمزه المولَّد — الحجز فوق دورة حياة المنتج ═══
-
-    [Fact]
-    public async Task DeactivatedProduct_GeneratedCodeStillOccupied()
-    {
-        var seed = await SeedAsync($"ib-m-{Guid.NewGuid():N}"[..12]);
-        int baseUnit = await BaseUnitIdAsync(seed.ProductId);
-
-        var gen = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId);
-        Assert.True(gen.IsSuccess, gen.Message);
-        string code;
-        await using (var db = _fx.CreateContext())
-        {
-            code = (await db.ProductBarcodes.AsNoTracking()
-                .SingleAsync(b => b.ProductBarcodeId == gen.Data!)).Barcode;
-
-            // تعطيل المنتج نفسه (حذف ناعم — لا حذف فيزيائي في هذا النظام)
-            var p = await db.Products.SingleAsync(p => p.ProductId == seed.ProductId);
-            p.IsActive = false;
-            await db.SaveChangesAsync();
-        }
-
-        // الصف المولَّد باقٍ موسومًا — والفهرس الفريد يحجبه مهما كانت الحالات
-        await using (var verify = _fx.CreateContext())
-        {
-            var still = await verify.ProductBarcodes.AsNoTracking()
-                .SingleAsync(b => b.ProductBarcodeId == gen.Data!);
-            Assert.Equal(code, still.Barcode);
-            Assert.True(still.IsGenerated);
-        }
-    }
-
-    // ═══ n) الإرث يحلّ كما هو: رمز S القديم (موسم IsGenerated = 1 بالسكربت)
-    // يبقى محلولًا ومطبوعًا — لا إعادة كتابة جماعية للتاريخ أبدًا ═══
+    // ═══ k) الإرثي يبقى مولَّدًا وقابلًا للحل — التصنيف المخزَّن هو السلطة ═══
 
     [Fact]
     public async Task LegacyInternalCode_StillResolves_AndMarkedGenerated()
     {
-        var seed = await SeedAsync($"ib-n-{Guid.NewGuid():N}"[..12]);
+        var seed = await SeedAsync($"mb-k-{Guid.NewGuid():N}"[..12]);
         int baseUnit = await BaseUnitIdAsync(seed.ProductId);
+        var synth = (Year: 2010, Month: 6);
 
-        // رمز إرثي بنمط المولّد القديم بدقة (S + 6 تاريخ + 5 أرقام = 12 خانة) —
-        // ذيل عشوائي كي لا يتصادم مع صفوف اختبارات سابقة في نفس القاعدة
-        string legacy = $"S261203{Random.Shared.Next(0, 100000):D5}";
+        // رمز إرثي S+11 خانة (نمط المولّد الأقدم) يُدخل كمولَّد مباشرة
         await using (var db = _fx.CreateContext())
         {
-            await db.Database.ExecuteSqlRawAsync($@"
-INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive, IsGenerated)
-VALUES ({seed.ProductId}, {baseUnit}, N'{legacy}', 1, 1)");
+            var row = new ProductBarcode
+            {
+                ProductId = seed.ProductId,
+                ProductUnitId = baseUnit,
+                Barcode = "S26010100001",
+                IsActive = true,
+                IsGenerated = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.ProductBarcodes.Add(row);
+            await db.SaveChangesAsync();
         }
 
+        // 1) الحل يعمل على الإرثي
         await using (var db = _fx.CreateContext())
         {
-            var r = await new clsProductService(db).ResolveBarcodeAsync(legacy);
-            Assert.True(r.IsSuccess, r.Message);
-            Assert.Equal(seed.ProductId, r.Data!.ProductId);
+            var resolved = await new clsProductService(db).ResolveBarcodeAsync("S26010100001");
+            Assert.True(resolved.IsSuccess, resolved.Message);
+            Assert.Equal(seed.ProductId, resolved.Data!.ProductId);
         }
 
-        // وموسومة إرثًا: الفهرس المُرشَّح يحجب رمزها مدى الحياة (لا حذف ولا إعادة)
+        // 2) والتوليد الشهري الجديد لا يتأثر به: رمز رقمي منفصل بترتيبه
+        var gen = await GenerateAsync(seed.ProductId, baseUnit, seed.UserId,
+            periodDate: SynthDate(synth));
+        Assert.True(gen.IsSuccess, gen.Message);
         await using (var verify = _fx.CreateContext())
         {
-            var row = await verify.ProductBarcodes.AsNoTracking()
-                .SingleAsync(b => b.Barcode == legacy);
-            Assert.True(row.IsGenerated);
+            AssertMonthlyShape((await verify.ProductBarcodes.AsNoTracking()
+                .SingleAsync(b => b.ProductBarcodeId == gen.Data)).Barcode,
+                SynthPeriod(synth));
         }
     }
 
-    // ═══ عتبة الصعود على القاعدة الحقيقية: امتلاء الطبقة يُقرأ من الصفوف
-    // الفعلية (لا عدد المنتجات) — بذر منتج رَميّ بقيم حرة والتنظيف في finally
-    // كي لا يلوث امتلاؤه بقية الاختبارات (fact a يشترط طبقة 4) ═══
+    // ═══ l) بنية قاعدة الترقية: جدول العدّاد + قيود المحرك ═══
 
-    /// <summary>بذر N رمزًا رقميًا حرًا بطول L خانات على منتج رَميّ (قيم من
-    /// مساحة الطبقة غير المشغولة حصرًا) — بذر دفعة واحدة INSERT..SELECT لا
-    /// صفًا صفًا، فبذر 60 ألفًا ثوانٍ لا دقائق.</summary>
-    private async Task SeedOccupiedAsync(int productId, int unitId, int length, int count)
+    [Fact]
+    public async Task UpgradedFixture_HasCounterTable_WithEngineConstraints()
     {
         await using var db = _fx.CreateContext();
-        string pad = new('0', length);
-        await db.Database.ExecuteSqlRawAsync($@"
-;WITH digits AS (
-    SELECT CAST(0 AS bigint) AS i
-    UNION ALL SELECT i + 1 FROM digits WHERE i < {Math.Pow(10, length) - 1}
-), free AS (
-    SELECT TOP ({count}) i FROM digits
-    WHERE NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
-                      WHERE b.Barcode = RIGHT(N'{pad}' + CAST(i AS nvarchar(18)), {length}))
-    ORDER BY i
-)
-INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive, IsGenerated)
-SELECT {productId}, {unitId}, RIGHT(N'{pad}' + CAST(i AS nvarchar(18)), {length}), 1, 0
-FROM free OPTION (MAXRECURSION 0);");
-    }
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != System.Data.ConnectionState.Open)
+            await conn.OpenAsync(); // أمر ADO خام — EF لا يفتح الاتصال تلقائيًا هنا
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+SELECT COUNT(*) FROM sys.check_constraints c
+JOIN sys.tables t ON t.object_id = c.parent_object_id
+WHERE t.name = N'BarcodeNumberCounters'
+  AND c.name IN (N'CK_BarcodeNumberCounters_Number', N'CK_BarcodeNumberCounters_Period')";
+        Assert.Equal(2, (int)(await cmd.ExecuteScalarAsync())!); // قيدا الصيغة والسقف
 
-    /// <summary>منتج رَميّ للبذر + تنظيفه (صفوفه حصرًا) في finally.</summary>
-    private async Task<(int ProductId, int UnitId)> CreateThrowawayProductAsync(TestSeed seed, string name)
-    {
-        int pid = await CreateProductAsync(seed, name);
-        return (pid, await BaseUnitIdAsync(pid));
+        cmd.CommandText = @"SELECT COUNT(*) FROM sys.key_constraints
+WHERE name = N'PK_BarcodeNumberCounters'";
+        Assert.Equal(1, (int)(await cmd.ExecuteScalarAsync())!); // المفتاح الأساسي
     }
-
-    /// <summary>تنظيف البذر: صفوف الباركود للمنتج الرَميّ حصرًا.</summary>
-    private async Task CleanupProductBarcodesAsync(int productId)
-    {
-        await using var db = _fx.CreateContext();
-        await db.Database.ExecuteSqlRawAsync(
-            $"DELETE FROM dbo.ProductBarcodes WHERE ProductId = {productId}");
-    }
-
-    // ═══ o) الصعود 4→5 عند العتبة بالضبط: 5999 مشغولًا (59.99%) يبقى 4-خانات،
-    // و6000 (60%) يصعد 5-خانات — الحد مُثبت على امتلاء فعلي لا عدد منتجات ═══
 
     [Fact]
-    public async Task Escalation_4to5_AtExactThreshold()
-    {
-        var seed = await SeedAsync($"ib-o-{Guid.NewGuid():N}"[..12]);
-        var (pid, uid) = await CreateThrowawayProductAsync(seed, "منتج-ib-o-بذر");
-        int targetUnit = await BaseUnitIdAsync(seed.ProductId);
-        try
-        {
-            await using var db = _fx.CreateContext();
-            int occ4 = await db.Database.SqlQuery<int>($@"
-                SELECT COUNT(*) AS Value FROM dbo.ProductBarcodes
-                WHERE LEN(Barcode) = 4 AND Barcode NOT LIKE N'%[^0-9]%'").SingleAsync();
-
-            // 1) البذر حتى 6000 بالضبط (لا توليد بينهما يزحزح الحد)
-            await SeedOccupiedAsync(pid, uid, 4, 6000 - occ4);
-            await using (var v = _fx.CreateContext())
-            {
-                int now = await v.Database.SqlQuery<int>($@"
-                    SELECT COUNT(*) AS Value FROM dbo.ProductBarcodes
-                    WHERE LEN(Barcode) = 4 AND Barcode NOT LIKE N'%[^0-9]%'").SingleAsync();
-                Assert.Equal(6000, now); // الامتلاء عند العتبة بالضبط
-            }
-
-            // 2) عند 6000 (60%): يصعد 5-خانات — والصاعد لا يضيف لطبقة 4
-            var above = await GenerateAsync(seed.ProductId, targetUnit, seed.UserId);
-            Assert.True(above.IsSuccess, above.Message);
-            await using (var v = _fx.CreateContext())
-            {
-                var row = await v.ProductBarcodes.AsNoTracking()
-                    .SingleAsync(b => b.ProductBarcodeId == above.Data!);
-                Assert.Equal(5, row.Barcode.Length); // صعد بالضبط عند 60%
-            }
-
-            // 3) إرجاع رمز واحد للحر (5999 = 59.99%): التوليد يبقى 4-خانات
-            await db.Database.ExecuteSqlRawAsync($@"
-DELETE FROM dbo.ProductBarcodes
-WHERE ProductId = {pid} AND IsGenerated = 0
-  AND Barcode = (SELECT MIN(Barcode) FROM dbo.ProductBarcodes
-                 WHERE ProductId = {pid} AND IsGenerated = 0)");
-            var below = await GenerateAsync(seed.ProductId, targetUnit, seed.UserId);
-            Assert.True(below.IsSuccess, below.Message);
-            await using (var v = _fx.CreateContext())
-            {
-                var row = await v.ProductBarcodes.AsNoTracking()
-                    .SingleAsync(b => b.ProductBarcodeId == below.Data!);
-                Assert.Equal(4, row.Barcode.Length); // تحت العتبة: لم يصعد
-            }
-        }
-        finally
-        {
-            await CleanupProductBarcodesAsync(pid); // البذر يُمسح — القاعدة كما كانت
-        }
-    }
-
-    // ═══ p) الصعود 5→6 عند العتبة: 60000 مشغولًا في طبقة 5 → 6-خانات
-    // (بذر 60 ألفًا دفعة واحدة — ثوانٍ لا دقائق). الصعودان 6→7 و7→8 بنفس
-    // المعادلة نقسًا (600 ألف/6 ملايين صفًا) — الحساب مُثبت بحتًا في
-    // InternalBarcodePolicyTests وتُغطي 4→5 و5→6 المعادلة على القاعدة. ═══
-
-    [Fact]
-    public async Task Escalation_5to6_AtExactThreshold()
-    {
-        var seed = await SeedAsync($"ib-p-{Guid.NewGuid():N}"[..12]);
-        var (pid, uid) = await CreateThrowawayProductAsync(seed, "منتج-ib-p-بذر");
-        int targetUnit = await BaseUnitIdAsync(seed.ProductId);
-        try
-        {
-            await using var db = _fx.CreateContext();
-
-            // الحالة الممكنة: طبقة 4 فوق عتبتها أولًا (6000) — وإلا كان التوليد
-            // صحيحًا في العودة إليها (أقصر طبقة تحت العتبة)؛ رموز طبقة 5 لا
-            // تتراكم في الواقع إلا بعد بلوغ طبقة 4 عتبتها
-            int occ4 = await db.Database.SqlQuery<int>($@"
-                SELECT COUNT(*) AS Value FROM dbo.ProductBarcodes
-                WHERE LEN(Barcode) = 4 AND Barcode NOT LIKE N'%[^0-9]%'").SingleAsync();
-            await SeedOccupiedAsync(pid, uid, 4, 6000 - occ4);
-
-            int occ5 = await db.Database.SqlQuery<int>($@"
-                SELECT COUNT(*) AS Value FROM dbo.ProductBarcodes
-                WHERE LEN(Barcode) = 5 AND Barcode NOT LIKE N'%[^0-9]%'").SingleAsync();
-
-            // البذر حتى 60000 بالضبط (60% من 100000)
-            await SeedOccupiedAsync(pid, uid, 5, 60000 - occ5);
-            await using (var v = _fx.CreateContext())
-            {
-                int now = await v.Database.SqlQuery<int>($@"
-                    SELECT COUNT(*) AS Value FROM dbo.ProductBarcodes
-                    WHERE LEN(Barcode) = 5 AND Barcode NOT LIKE N'%[^0-9]%'").SingleAsync();
-                Assert.Equal(60000, now);
-            }
-
-            var r = await GenerateAsync(seed.ProductId, targetUnit, seed.UserId);
-            Assert.True(r.IsSuccess, r.Message);
-            await using (var v = _fx.CreateContext())
-            {
-                var row = await v.ProductBarcodes.AsNoTracking()
-                    .SingleAsync(b => b.ProductBarcodeId == r.Data!);
-                Assert.Equal(6, row.Barcode.Length); // صعد إلى 6 بالضبط عند 60%
-                Assert.True(row.IsGenerated);
-            }
-        }
-        finally
-        {
-            await CleanupProductBarcodesAsync(pid); // 60 ألف بذرة تُمسح كاملةً
-        }
-    }
-
-    // ═══ q) تغليف المثبّت: سكربت Upgrade_25 في حزمة التثبيت ═══
-
-    [Fact]
-    public async Task Installer_Includes_Upgrade25_Migration()
+    public async Task Installer_Includes_Upgrade26_Migration()
     {
         string repoRoot = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..");
-        string ps1 = await File.ReadAllTextAsync(Path.Combine(repoRoot, "installer", "build-installer.ps1"));
         string iss = await File.ReadAllTextAsync(Path.Combine(repoRoot, "installer", "setup.iss"));
-
-        Assert.Contains("Upgrade_25_InternalBarcodePolicy.sql", ps1);
-        Assert.Contains("Upgrade_25_InternalBarcodePolicy.sql", iss);
-    }
-
-    // ═══ r) تركيب القاعدة المُرقَّاة (سلسلة الإقلاع حتى Upgrade_25) يحمل
-    // كل كائنات السياسة: العمود + الفهرس الفريد المُرشَّح + فهرس البحث ═══
-
-    [Fact]
-    public async Task UpgradedFixture_HasAllUpgrade25Objects()
-    {
-        await using var db = _fx.CreateContext();
-        int objects = await db.Database.SqlQuery<int>($@"
-            SELECT
-                (SELECT COUNT(*) FROM sys.columns
-                 WHERE object_id = OBJECT_ID(N'dbo.ProductBarcodes') AND name = N'IsGenerated')
-              + (SELECT COUNT(*) FROM sys.indexes
-                 WHERE name = N'UQ_ProductBarcodes_Barcode_Generated'
-                   AND object_id = OBJECT_ID(N'dbo.ProductBarcodes')
-                   AND has_filter = 1)
-              + (SELECT COUNT(*) FROM sys.indexes
-                 WHERE name = N'IX_ProductBarcodes_Barcode'
-                   AND object_id = OBJECT_ID(N'dbo.ProductBarcodes')) AS Value").SingleAsync();
-        Assert.Equal(3, objects); // عمود + فهرس فريد مُرشَّح + فهرس بحث
+        string ps1 = await File.ReadAllTextAsync(Path.Combine(repoRoot, "installer", "build-installer.ps1"));
+        Assert.Contains("Upgrade_26_MonthlyBarcodeSequence.sql", iss);
+        Assert.Contains("Upgrade_26_MonthlyBarcodeSequence.sql", ps1);
+        Assert.True(File.Exists(Path.Combine(repoRoot, "Upgrade_26_MonthlyBarcodeSequence.sql")));
     }
 }
