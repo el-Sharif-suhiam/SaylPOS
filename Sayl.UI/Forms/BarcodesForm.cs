@@ -107,21 +107,31 @@ namespace Sayl.UI.Forms
                 Name = "colBarcode",
                 HeaderText = AppLang.T("Products.Barcodes.ColBarcode"),
                 ReadOnly = true,
-                FillWeight = 44
+                FillWeight = 40
             });
             _gridBarcodes.Columns.Add(new DataGridViewTextBoxColumn
             {
                 Name = "colUnit",
                 HeaderText = AppLang.T("Products.Barcodes.ColUnit"),
                 ReadOnly = true,
-                FillWeight = 34
+                FillWeight = 30
             });
             _gridBarcodes.Columns.Add(new DataGridViewTextBoxColumn
             {
                 Name = "colStatus",
                 HeaderText = AppLang.T("Products.Barcodes.ColStatus"),
                 ReadOnly = true,
-                FillWeight = 22
+                FillWeight = 17
+            });
+            // الترقية 26: عمود النوع — التمييز بين المولَّد واليدوي من التصنيف
+            // المخزَّن (IsGenerated) لا من شكل الرمز: الرمز اليدوي الذي يطابق
+            // صيغة YYYYMMNNNNNN يبقى «يدوي»
+            _gridBarcodes.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "colType",
+                HeaderText = AppLang.T("Products.Barcodes.ColType"),
+                ReadOnly = true,
+                FillWeight = 13
             });
             _gridBarcodes.CellDoubleClick += (_, _) => EditSelected();
             _gridBarcodes.SelectionChanged += (_, _) => UpdateToggleLabel();
@@ -267,13 +277,19 @@ namespace Sayl.UI.Forms
                 string statusKey = !b.IsActive ? "Products.Barcodes.StatusInactive"
                     : !b.UnitIsActive ? "Products.Barcodes.UnitInactiveStatus"
                     : "Products.Barcodes.StatusActive";
-                int row = _gridBarcodes.Rows.Add(b.Barcode, b.UnitName, AppLang.T(statusKey));
+                int row = _gridBarcodes.Rows.Add(b.Barcode, b.UnitName, AppLang.T(statusKey),
+                    AppLang.T(b.IsGenerated ? "Products.Barcodes.TypeGenerated" : "Products.Barcodes.TypeManual"));
                 _gridBarcodes.Rows[row].Tag = b; // الإجراءات تحلّ الصف بالكامل — بلا تحليل أعمدة
 
                 var cell = _gridBarcodes.Rows[row].Cells["colStatus"];
                 cell.Style.ForeColor = !b.IsActive ? AppTheme.TextMuted
                     : !b.UnitIsActive ? AppTheme.Warning
                     : AppTheme.Success;
+
+                // النوع: المولَّد بلون الهوية (يُقرأ فورًا كرمز نظام)، واليدوي
+                // رمادي هادئ (أدخله المستخدم ولا تمييز خاص به)
+                var typeCell = _gridBarcodes.Rows[row].Cells["colType"];
+                typeCell.Style.ForeColor = b.IsGenerated ? AppTheme.Primary : AppTheme.TextMuted;
             }
 
             // حالة فارغة بسيطة: التلميح الفرعي يبقى ظاهرًا دائمًا (بلا رسوم خاصة)
@@ -454,6 +470,15 @@ namespace Sayl.UI.Forms
             if (!row.IsActive)
             {
                 UiHelpers.ShowError(this, AppLang.T("Products.Barcodes.RowInactive"));
+                return;
+            }
+            // الترقية 26: الرمز المولَّد لا يُعدَّل (قيمة الشهر/التسلسل ثابتة بعد
+            // الإنشاء) — «التعديل» هنا = استبدال (إضافة صف جديد + تعطيل القديم)
+            // فيبدو الرمز قد تغيّر رغم أنه مولَّد لا يُلمَس؛ التفعيل/التعطيل
+            // يبقى متاحًا بقواعده نفسها
+            if (row.IsGenerated)
+            {
+                UiHelpers.ShowError(this, AppLang.T("Products.Barcodes.GeneratedImmutable"));
                 return;
             }
             _ = ReplaceAsync(row);
