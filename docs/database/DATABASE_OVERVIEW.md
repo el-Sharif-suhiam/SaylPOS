@@ -34,7 +34,7 @@ Column defaults are `SYSUTCDATETIME()` (Upgrade_15; see §7).
 | `Users` | Login accounts, BCrypt `PasswordHash`, optional `EmployeeId` link, `MustChangePassword` |
 | `Products` | Stock items, services, manufactured goods. `BasePrice` (sell), `CostPrice` (last-purchase reference) |
 | `ProductUnits` | Multi-unit of measure: one base row per product (`IsBase = 1`, factor 1) plus alternative units with `FactorToBase`. Alternative-unit sell prices are **derived** at read time (base price × factor) — `PricePerUnit` is a legacy column kept for history, never written by current code |
-| `ProductBarcodes` | Multiple barcodes per product, each bound to a product unit via a composite FK. `IsGenerated` marks internal codes as permanent reservations (deactivated ones are never reissued). Generation follows the 4→8-digit escalating policy with an `sp_getapplock` allocation lock (Upgrade_25) |
+| `ProductBarcodes` | Multiple barcodes per product, each bound to a product unit via a composite FK. `IsGenerated` marks internal codes as permanent reservations (deactivated ones are never reissued). New generated codes follow the monthly sequence `YYYYMMNNNNNN` (store-local month) allocated under an `sp_getapplock` transaction lock (Upgrade_25/26) |
 | `Batches` | Lot control: batch number, expiry, quantity, `UnitCost` (acquisition cost — COGS source), `IsQuarantined` |
 | `Inventory` | Per-product stock summary: available, reserved, `LastCountedAt` |
 | `StockReservations` | Reservation ownership per (suspended invoice, product) |
@@ -42,6 +42,7 @@ Column defaults are `SYSUTCDATETIME()` (Upgrade_15; see §7).
 | `InvoiceItems` | Line items with `BatchId`, `ItemPrice`, `ItemCost` (effective unit cost); unit snapshot columns (`UnitName`, `UnitFactorToBase`, `EnteredQuantity`, Upgrade_21) freeze the unit text each line was recorded with |
 | `CreditApprovals` | One manager approval per over-limit credit sale; consumed exactly once via CAS inside the checkout transaction; `CK_CreditApprovals_GrantPolicy` (Upgrade_18) requires a granted row to represent a real overrun of a positive limit |
 | `InvoiceNumberCounters` | Annual per-type invoice numbering counters (Upgrade_19) |
+| `BarcodeNumberCounters` | Monthly internal barcode sequence counters — one row per store-local month `YYYYMM`, `LastNumber` capped at 999999 by a CHECK (Upgrade_26) |
 | `Payments` | `income`/`outcome` cash records linked to an invoice or a party; `SessionId` attributes the cash to a drawer |
 | `StockMovements` | Immutable audit log of every stock change (`purchase`, `sale`, `customer_return`, `supplier_return`, `adjustment_in`, `adjustment_out`) with `SourceType`/`SourceId` provenance |
 | `StockCounts` | Physical count lines: book snapshot, counted quantity, book-at-count snapshot, posting flags, `PostedMovementId` |
@@ -171,9 +172,11 @@ screens.
   matter). See [SYSTEM_ARCHITECTURE.md §7](../architecture/SYSTEM_ARCHITECTURE.md#7-transaction-handling-and-concurrency).
 - `sp_getapplock` named locks for stock-count open/post
   (`StockCountSession`/`StockCountPost`) and internal-barcode allocation
-  (`InternalBarcodeAllocation`, Exclusive, transaction-owned, Upgrade_25 — the
-  occupancy probe + insert for a candidate code are serialized across parallel
-  terminals so two cashiers can never win the same generated code).
+  (`BarcodeNumber:YYYYMM`, Exclusive, transaction-owned, Upgrade_26 — the
+  per-month counter update and the generated-barcode insert share one
+  transaction and are serialized across parallel terminals so two cashiers
+  can never win the same monthly number; a rolled-back insert rolls the
+  counter back with it).
 - CAS-style conditional UPDATEs for state transitions (invoice status claims, fiscal
   close, conditional batch decrement `AND BatchQuantity >= @qty`).
 - Atomic raw-SQL increments for quantities and balances.
@@ -202,6 +205,7 @@ line's adjustment commits in its own transaction, and the
 | `Upgrade_23_ProductBarcodes.sql` | `ProductBarcodes` table (multiple barcodes per product, each bound to a product unit) + legacy `Products.Barcode` migration; collision preflight aborts loudly naming the conflicting values, one transaction rolls back completely on failure, and a failed migration refuses startup (`Program.cs` boot gate) |
 | `Upgrade_24_BarcodeUnitIntegrity.sql` | Composite foreign key `FK_ProductBarcodes_Product_Unit (ProductId, ProductUnitId)` → candidate key `UQ_ProductUnits_Product_UnitId` on `ProductUnits`: a barcode can only point at a unit of its own product (the two FKs were independent before). No cascade — barcode history is never deleted through units |
 | `Upgrade_25_InternalBarcodePolicy.sql` | Internal barcode generation policy: `ProductBarcodes.IsGenerated` (permanent-reservation flag) + filtered unique index `UQ_ProductBarcodes_Barcode_Generated (Barcode) WHERE IsGenerated = 1` (ignores `IsActive` — a deactivated internal code is never reissued) + non-unique `IX_ProductBarcodes_Barcode` (occupancy lookups seek, not scan). Legacy `S + 11 digits` (12-char) rows are backfilled as generated; a preflight aborts loudly naming any duplicate legacy S-pairs (the old generator only blocked *active* duplicates) instead of failing mid-migration on a duplicate key (also runs at startup via the product-barcode ensure block) |
+| `Upgrade_26_MonthlyBarcodeSequence.sql` | Monthly internal barcode sequence: `BarcodeNumberCounters` table — one counter row per store-local month (`Period CHAR(6) 'YYYYMM'` primary key, `LastNumber` 0..999999 by a CHECK, plus a period-format CHECK). Purely additive (new empty table, no backfill): all existing barcode rows keep their values and stored `IsGenerated` classification — legacy, generated, manual, inactive and alternative-unit rows are untouched. Idempotent guarded `CREATE TABLE` (also runs at startup via the product-barcode ensure block) |
 
 The application also applies idempotent schema upgrades at startup
 (`EnsureSchemaUpgradesAsync`, `EnsureReservationSchemaAsync`,

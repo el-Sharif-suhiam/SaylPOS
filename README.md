@@ -182,6 +182,7 @@ All scripts live in the repository root and run with `sqlcmd`, for example:
 | `Upgrade_23_ProductBarcodes.sql` | Older databases: `ProductBarcodes` table plus legacy `Products.Barcode` migration. |
 | `Upgrade_24_BarcodeUnitIntegrity.sql` | Older databases: composite FK so a barcode can only point at a unit of its own product. |
 | `Upgrade_25_InternalBarcodePolicy.sql` | Older databases: internal-barcode generation policy (`IsGenerated` permanent reservations + filtered unique generated-code index). |
+| `Upgrade_26_MonthlyBarcodeSequence.sql` | Older databases: monthly internal barcode sequence (`BarcodeNumberCounters` — one counter row per store-local month `YYYYMM`, capacity 999999, shared across all terminals). |
 
 In addition, the application applies idempotent schema upgrades automatically at
 startup (`EnsureSchemaUpgradesAsync`, `EnsureReservationSchemaAsync`,
@@ -190,7 +191,8 @@ created by an older `SaylDB.sql` is brought
 forward on first launch — these cover `Upgrade_10` through `Upgrade_14` plus the
 `Upgrade_16` credit-limit backfill, the `Upgrade_17` credit-approvals table, the
 `Upgrade_18` credit-approval grant-policy constraint, and the
-`Upgrade_23`/`Upgrade_24`/`Upgrade_25` barcode tables and policy
+`Upgrade_23`/`Upgrade_24`/`Upgrade_25`/`Upgrade_26` barcode tables, policy and
+monthly counter
 (`Upgrade_14_SystemLogsUserIdNullable.sql` has no manual step). On a database with
 zero active users, the app creates the default `admin` account and forces a password
 change at first sign-in.
