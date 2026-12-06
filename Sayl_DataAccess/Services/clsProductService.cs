@@ -264,23 +264,15 @@ WHERE p.Barcode IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM dbo.ProductBarcodes b
                   WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))
 
-/* ═══ Upgrade_25: عمود IsGenerated + الفهرس المُرشَّح (تاريخيًا؛ السياسة الحالية Upgrade_26 رمز 12 خانة YYYYMMNNNNNN) ═══
-   العمود IsGenerated (علم الحجز الدائم) + backfill الإرث بالمعيار الصارم:
-   12 خانة، S كبيرة، 11 رقمًا ASCII فقط تحت Latin1_General_BIN2 (لا s
-   صغيرة ولا أرقام علوية)، وتاريخ yyMMdd صالح (المولّد القديم كان
-   S + yyMMdd + 5 أرقام بتاريخ متجر صالح) — لا يُصنَّف رمز مصانع رقمي
-   ولا شبيه خارجي داخليًا بالخطأ
-   + الفهرس الفريد
-   المُرشَّح (WHERE IsGenerated = 1 بلا شرط الحالة: المعطَّل محجوز أيضًا)
-   + فهرس البحث (فحص «هل الرمز مشغول؟» في حلقة التخصيص seek لا scan).
-   preflight التكرار داخل مجموعة «سيصير مولَّدًا» كاملة (الموسومة +
-   المرشَّحة): المولّد القديم كان يمنع تكرار النشط فقط، والفهرس الجديد
-   يقارن بترتيب القاعدة غير الحساس لحالة الأحرف — إجهاض صاخب قبل أي
-   تغيير بدل فشل «مفتاح مكرر» نصف طريق، وبلا إجهاض على شبيه خارجي غير
-   موسوم لن يدخل الفهرس.
-   مقصودًا بعد ترحيل الإرث أعلاه: صفوف S المُرحَّلة طازجًا تدخل الفحص
-   والموسمة والفهرس في نفس الدفعة — لا إرثي غير موسوم يبقى خلفها.
-   كل خطوة بحارس مستوى كائن/عمود مستقل — إعادة التشغيل لا تُكرر شيئًا. */
+/* ═══ Upgrade_25: عمود IsGenerated + الفهرس المُرشَّح (سياسة محافظة) ═══
+   يضيف العمود IsGenerated (0 افتراضي) ويُنشئ الفهرس الفريد المُرشَّح
+   (WHERE IsGenerated = 1، بلا شرط الحالة: المعطَّل محجوز أيضًا) وفهرس
+   البحث. لا يُصنّف أي صف قديم تلقائيًا — القيم غير المصنَّفة تبقى
+   IsGenerated=0 ويجب أن تبقى قابلة للحل/الاستخدام كما هي.
+   preflight يُفحص فقط على الصفوف الموسومة أصلًا IsGenerated=1 (تكرار
+   حقيقي داخل نطاق الفهرس) ويُجهض صاخبًا بتسمية المعرّفين؛ لا يُجهض على
+   تكرار/التباس شبهات غير مصنَّفة. كل خطوة بحارس مستقل — إعادة التشغيل
+   no-op آمن (لا فشل 2601، لا إعادة تصنيف، لا 1->0). */
 IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
    AND NOT EXISTS (SELECT 1 FROM sys.columns
                    WHERE object_id = OBJECT_ID(N'dbo.ProductBarcodes')
@@ -289,53 +281,55 @@ IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
         ADD IsGenerated BIT NOT NULL
             CONSTRAINT DF_ProductBarcodes_IsGenerated DEFAULT (0);
 
+-- UPGRADE_25_BATCH_SPLIT: the block below references IsGenerated and must run in a separate batch
+-- so SQL Server compiles it after the column-add above (upgrade path: table exists, column missing).
+
+-- Preflight + generated unique index (only when the index is missing).
+-- Preflight considers ONLY rows already IsGenerated = 1 (the rows that will
+-- enter the filtered unique index). Unclassified lookalikes (IsGenerated = 0)
+-- are intentionally ignored here: they are not indexed and must not block
+-- migration.
 IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
    AND NOT EXISTS (SELECT 1 FROM sys.indexes
                    WHERE name = N'UQ_ProductBarcodes_Barcode_Generated'
                      AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
 BEGIN
-    DECLARE @genConflicts nvarchar(max) = N'';
+    DECLARE @dupConflicts nvarchar(max) = N'';
     ;WITH GeneratedSet AS (
         SELECT b.ProductBarcodeId, b.Barcode
         FROM dbo.ProductBarcodes b
         WHERE b.IsGenerated = 1
-           OR (b.IsGenerated = 0
-               AND LEN(b.Barcode) = 12
-               AND b.Barcode COLLATE Latin1_General_BIN2 LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-               AND TRY_CONVERT(date, N'20' + SUBSTRING(b.Barcode, 2, 6), 112) IS NOT NULL)
     )
-    SELECT @genConflicts = @genConflicts
-        + CASE WHEN @genConflicts = N'' THEN N'' ELSE N'; ' END
+    SELECT @dupConflicts = @dupConflicts
+        + CASE WHEN @dupConflicts = N'' THEN N'' ELSE N'; ' END
         + N'''' + g.Barcode + N''': #' + CAST(g.ProductBarcodeId AS nvarchar(20))
         + N' = #' + CAST(g2.ProductBarcodeId AS nvarchar(20))
     FROM GeneratedSet g
     JOIN GeneratedSet g2
-        ON g2.Barcode = g.Barcode -- ترتيب العمود = ترتيب الفهرس الفريد
-       AND g2.ProductBarcodeId > g.ProductBarcodeId; -- كل زوج مرة واحدة
-    IF @genConflicts <> N''
+        ON g2.Barcode = g.Barcode -- column collation = index collation
+       AND g2.ProductBarcodeId > g.ProductBarcodeId; -- report each pair once
+    IF @dupConflicts <> N''
     BEGIN
-        DECLARE @genMsg nvarchar(2048) =
-            N'Upgrade_25: صفان داخل مجموعة الرموز المولَّدة (موسومة أو مرشَّحة للوسم) بنفس الرمز — الفهرس الفريد الجديد يقارن بترتيب القاعدة غير الحساس لحالة الأحرف وكان سيفشل بمفتاح مكرر. حسم الصف الصحيح قرار يدوي (لا اختيار صامت): ' + @genConflicts;
-        THROW 51025, @genMsg, 1;
+        DECLARE @dupMsg nvarchar(2048) =
+            N'Upgrade_25: duplicate already-generated (IsGenerated=1) barcode values would violate UQ_ProductBarcodes_Barcode_Generated. Resolve the conflict manually (no automatic reclassification/deletion). Conflicting ids: ' + @dupConflicts;
+        THROW 51025, @dupMsg, 1;
     END;
 
-    UPDATE dbo.ProductBarcodes
-    SET IsGenerated = 1
-    WHERE IsGenerated = 0
-      AND LEN(Barcode) = 12
-      AND Barcode COLLATE Latin1_General_BIN2 LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-      AND TRY_CONVERT(date, N'20' + SUBSTRING(Barcode, 2, 6), 112) IS NOT NULL;
+    -- No automatic backfill/classification. Existing IsGenerated values are
+    -- authoritative; unclassified rows remain IsGenerated = 0.
 
     CREATE UNIQUE INDEX UQ_ProductBarcodes_Barcode_Generated
         ON dbo.ProductBarcodes(Barcode)
         WHERE IsGenerated = 1;
 END;
 
+-- Non-unique lookup index for occupancy/search (seek, not scan).
 IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
    AND NOT EXISTS (SELECT 1 FROM sys.indexes
                    WHERE name = N'IX_ProductBarcodes_Barcode'
                      AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
-    CREATE INDEX IX_ProductBarcodes_Barcode ON dbo.ProductBarcodes(Barcode);
+    CREATE INDEX IX_ProductBarcodes_Barcode
+        ON dbo.ProductBarcodes(Barcode);
 
 /* ═══ Upgrade_26: عدّاد التسلسل الشهري YYYYMMNNNNNN (توأم السكربت حرفيًا) ═══
    صف عدّاد لكل شهر (Period CHAR(6) مفتاح أساسي) — العدّاد في القاعدة لا في
@@ -397,7 +391,21 @@ IF OBJECT_ID(N'dbo.BarcodeNumberCounters', N'U') IS NULL
             {
                 // preflight الاصطدام والحواجز داخل الدفعة تُجرى بعد القسط على القفل —
                 // لا سباق ترحيل مزدوج بين طرفيتين متوازيتين على قاعدة مشتركة.
-                await _dbContext.Database.ExecuteSqlRawAsync(EnsureProductBarcodesSchemaSql);
+                // Split on marker: the Upgrade_25 index/preflight block references IsGenerated and
+                // must compile after the column-add batch (real upgrade path: table exists, column missing).
+                const string splitMarker = "-- UPGRADE_25_BATCH_SPLIT:";
+                int splitAt = EnsureProductBarcodesSchemaSql.IndexOf(splitMarker, StringComparison.Ordinal);
+                if (splitAt < 0)
+                {
+                    await _dbContext.Database.ExecuteSqlRawAsync(EnsureProductBarcodesSchemaSql);
+                }
+                else
+                {
+                    string part1 = EnsureProductBarcodesSchemaSql.Substring(0, splitAt);
+                    string part2 = EnsureProductBarcodesSchemaSql.Substring(splitAt);
+                    await _dbContext.Database.ExecuteSqlRawAsync(part1);
+                    await _dbContext.Database.ExecuteSqlRawAsync(part2);
+                }
                 await transaction.CommitAsync();
             }
             catch
@@ -1585,6 +1593,13 @@ IF @cur IS NULL
 BEGIN
     INSERT INTO dbo.BarcodeNumberCounters (Period, LastNumber) VALUES (@period, 0);
     SET @cur = 0;
+END
+
+-- @cur وصل لأقصى قيمة ممكنة فعليًا: بلوك الـ while = منتهي، لا يوجد رقم متاح.
+IF @cur >= 999999
+BEGIN
+    SELECT CAST(-2 AS bigint) AS Value;
+    RETURN;
 END
 DECLARE @seq int = @cur;
 WHILE @seq < 999999

@@ -1,38 +1,48 @@
 /* ============================================================
    Inspect_LegacyBarcodeClassification.sql
-   فحص تدقيقي للقراءة فقط (SELECT فقط — لا UPDATE/INSERT/DELETE
-   ولا DDL) لتصنيف صفوف dbo.ProductBarcodes القديمة قبل/بعد Upgrade_25.
-   لا يُشحن في المثبّت ولا يُشغَّل تلقائيًا — أداة تحقيق يدوية.
+   Read-only (SELECT only — no UPDATE/INSERT/DELETE/DDL) report for
+   reviewing dbo.ProductBarcodes rows against the conservative internal-
+   barcode reservation policy.
 
-   المولّد القديم (تاريخيًا): S + yyMMdd + 5 أرقام = 12 خانة،
-   بتاريخ المتجر المحلي الصالح دائمًا.
-   المعيار الصارم الحالي (Upgrade_25 preflight/backfill):
-     12 خانة + S كبيرة + 11 رقمًا ASCII فقط (تحت Latin1_General_BIN2)
-     + تاريخ yyMMdd صالح ('20' + الخانات 2..7 بصيغة 112).
+   Policy (conservative):
+   - IsGenerated is authoritative stored metadata. Upgrade_25 NEVER
+     auto-classifies rows by barcode appearance.
+   - Historical generator shape was S + yyMMdd + 5 digits (12 chars,
+     store-local date). Shape + valid date is only a CANDIDATE signal
+     for human review; it does NOT prove internal provenance (an
+     external supplier code can coincide).
+   - Only an explicit human reconciliation decision (by ProductBarcodeId,
+     using docs/database/Reconcile_LegacyBarcodeClassification.sql)
+     may set IsGenerated = 1 for an unclassified candidate.
 
-   التصنيف لكل صف:
-     KEEP            = IsGenerated = 1 (موسوم مسبقًا) — التصنيف المخزَّن
-                       سلطة، ولا يُمسّ ولا يُعاد تصنيفه.
-     AMBIGUOUS       = غير موسوم، الشكل الصارم يطابق، والتاريخ صالح:
-                       مرشَّح إرثي قوي لكن الشكل وحده لا يُثبت المصدر
-                       (رمز خارجي قد يصادف الشكل) → قرار بشري.
-     IMPOSSIBLE-DATE = غير موسوم، الشكل يطابق لكن yyMMdd مستحيل:
-                       المولّد القديم لم يكتب تاريخًا مستحيلًا → الأرجح خارجي.
-     LIKELY-EXTERNAL = لا يطابق الشكل الصارم (s صغيرة، أرقام علوية،
-                       طول مختلف، بادئة أخرى...) → لا يُصنَّف داخليًا.
+   Classification buckets:
+     KEEP            = IsGenerated = 1 (already reserved). Migration
+                       preserves it; never flipped to 0, never re-tagged.
+     AMBIGUOUS       = IsGenerated = 0 but strict shape matches AND
+                       yyMMdd is a valid date. Human decision required:
+                       may be a real legacy internal code or an external
+                       lookalike. Do NOT auto-tag.
+     IMPOSSIBLE-DATE = IsGenerated = 0, strict shape matches but yyMMdd
+                       is not a valid date. Not a valid legacy internal
+                       code under the historical generator.
+     LIKELY-EXTERNAL = Does not match the strict legacy shape
+                       (lowercase s, non-ASCII digit, wrong length/prefix,
+                       etc.). Not a candidate.
 
-   عمودا StrictAsciiShape / ValidYyMmDdDate هما نفس فحصَي SQL في
-   Upgrade_25 (والفحص النقي المقابل في clsInternalBarcodePolicy.IsLegacyInternalCode).
-   SameValueRows يكشف التكرار الذي قد يُفشل الفهرس الفريد (مقارنة العمود
-   غير حساسة لحالة الأحرف) — والصفوف المتساوية بترتيب القاعدة لا ثنائيًا
-   هي التي تُجهض Upgrade_25 بـ51025 أو تُفشل إعادة التشغيل بـ2601.
+   Strict predicate (matches IsLegacyInternalCode / the old generator shape):
+     12 chars + uppercase ASCII S + 11 ASCII digits (Latin1_General_BIN2)
+     + valid yyMMdd date (TRY_CONVERT date, '20' + chars 2..7, style 112).
+
+   SameValueRows counts rows sharing the same barcode value (column
+   collation) — useful to see collisions. Duplicate already-generated
+   (KEEP) rows are a real conflict (Upgrade_25 preflight throws 51025).
    ============================================================ */
 
 SET NOCOUNT ON;
 
 IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NULL
 BEGIN
-    RAISERROR(N'Inspect_LegacyBarcodeClassification: dbo.ProductBarcodes غير موجودة على هذه القاعدة (طبّق Upgrade_23 أولًا).', 16, 1);
+    RAISERROR(N'Inspect_LegacyBarcodeClassification: dbo.ProductBarcodes does not exist (apply Upgrade_23+ first).', 16, 1);
 END;
 ELSE
 BEGIN
@@ -89,13 +99,13 @@ BEGIN
         END AS Classification,
         CASE
             WHEN c.IsGenerated = 1 THEN
-                N'موسوم مسبقًا: IsGenerated=1 سلطة مخزَّنة — لا يُعاد تصنيفه ولا يُمسّ'
+                N'Already reserved (IsGenerated=1). Preserved; never auto-flipped or re-tagged.'
             WHEN c.StrictAsciiShape = 1 AND c.ParsedLegacyDate IS NOT NULL THEN
-                N'يطابق S+yyMMdd+D5 وتاريخه صالح — قد يكون إرثيًا أو خارجيًا مصادفًا؛ راجع المنتج والوحدة وتاريخ الإنشاء وتكرار القيمة قبل أي قرار'
+                N'Ambiguous candidate (S+yyMMdd+D5, valid date) but NOT classified. Human business decision required; reconcile only by explicit ProductBarcodeId if truly internal.'
             WHEN c.StrictAsciiShape = 1 THEN
-                N'شكل S+أرقام لكن yyMMdd مستحيل — المولّد القديم كان يكتب تاريخ المتجر الصالح، فالأرجح رمز خارجي'
+                N'Strict shape but invalid yyMMdd date. Not a valid legacy internal code; do not classify.'
             ELSE
-                N'لا يطابق الشكل الصارم (حالة أحرف/أرقام علوية/طول/بادئة) — لا يُصنَّف داخليًا'
+                N'Does not match strict legacy shape (case/digit/length/prefix differs). Not a candidate.'
         END AS EvidenceHint
     FROM Classified c
     LEFT JOIN dbo.Products p ON p.ProductId = c.ProductId

@@ -5,18 +5,24 @@ using Xunit;
 namespace Sayl.Tests;
 
 /// <summary>
-/// Finding 3 — التصنيف الصارم للباركود الإرثي: المولّد القديم كان
-/// S + yyMMdd + 5 أرقام بتاريخ متجر صالح، لكن backfill Upgrade_25 كان
-/// شكليًا (LIKE بترتيب غير حساس لحالة الأحرف) فيلتقط s الصغيرة والأرقام
-/// العلوية ولا يتحقق من التاريخ. هنا يُثبت:
-/// - القاعدة النقية IsLegacyInternalCode: ASCII فقط + تاريخ صالح.
-/// - السكربت الحقيقي على قاعدة SQL Server مؤقتة: يوسم الصالح فقط،
-///   ويحفظ الصفوف الغامضة/الخارجية والموسومة سلفًا بلا إعادة كتابة أي قيمة.
-/// - preflight: لا يُجهض على شبيه خارجي مكرر، ويُجهض 51025 على تكرار
-///   حقيقي (حتى بين صفين موسومين سلفًا — بدل فشل 2601 من الفهرس).
-/// - التوأم التشغيلي EnsureProductBarcodesSchemaSql يحمل نفس المعيار.
-/// السلامة: قاعدة مؤقتة باسم SaylCogsTest_{32hex} حصري، والإسقاط عبر
-/// حاجز النمط + التحقق باراميتر قبل أي أمر إتلاف (نمط DatabaseFixture).
+/// Conservative legacy-barcode classification policy (Upgrade_25 / runtime twin).
+/// Business-rule change: the migration/runtime schema ensure must NEVER auto-classify
+/// previously-unclassified rows by barcode appearance. A value that merely matches the
+/// historical internal shape (S + yyMMdd + 5 digits) may be an external supplier code
+/// that coincidentally matches, so shape+valid-date is only a human-review candidate
+/// signal, not proof of internal provenance.
+///
+/// Policy under test:
+/// - Preserve every barcode value exactly as stored (byte-for-byte) — no rewrites.
+/// - Preserve existing IsGenerated metadata: never flip 1 -> 0, never auto-tag 0 -> 1.
+/// - Unclassified legacy values remain IsGenerated = 0 and stay usable.
+/// - Preflight considers ONLY rows already IsGenerated = 1 (the set that enters the
+///   filtered unique index) and throws 51025 naming both ids on true duplicates.
+/// - Duplicate/ambiguous unclassified lookalikes do NOT abort migration and stay 0.
+/// - Re-run is a no-op for classification and never fails 2601.
+/// - Reconciliation is a separate manual, explicit-id-only script (human decision).
+///
+/// Safety: isolated scratch DB (SaylCogsTest_{guid}), dropped after each test.
 /// </summary>
 public partial class LegacyBarcodeClassificationTests
 {
@@ -31,8 +37,9 @@ public partial class LegacyBarcodeClassificationTests
     private static string Upgrade25Script =>
         File.ReadAllText(Path.Combine(RepoRoot, "Upgrade_25_InternalBarcodePolicy.sql"));
 
-    /// <summary>مخطط legacy أدنى: ProductBarcodes وحدها تكفي Upgrade_25
-    /// (عمود + preflight + backfill + فهرسان) — بلا بيانات منتجات.</summary>
+    private static string ReconcileScriptTemplate =>
+        File.ReadAllText(Path.Combine(RepoRoot, "docs", "database", "Reconcile_LegacyBarcodeClassification.sql"));
+
     private const string MinimalPre25TableSql = @"
 CREATE TABLE dbo.ProductBarcodes
 (
@@ -42,8 +49,6 @@ CREATE TABLE dbo.ProductBarcodes
     CreatedAt DATETIME2 NULL CONSTRAINT DF_ProductBarcodes_CreatedAt DEFAULT (SYSUTCDATETIME())
 );";
 
-    /// <summary>حالة «العمود أُضيف سابقًا والفهرس غائب» (تشغيل جزئي سابق):
-    /// يختبر أن preflight لا يفشل بـ2601 على تكرار بين الموسومة سلفًا.</summary>
     private const string MinimalPre25TableWithFlagSql = @"
 CREATE TABLE dbo.ProductBarcodes
 (
@@ -54,8 +59,6 @@ CREATE TABLE dbo.ProductBarcodes
     IsGenerated BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsGenerated DEFAULT (0)
 );";
 
-    /// <summary>مخطط أدنى للتوأم التشغيلي: Products/ProductUnits كي تمرّ
-    /// Upgrade_23/24/26 المحيطة بالكتلة 25 في نفس الدفعة.</summary>
     private const string MinimalTwinSchemaSql = @"
 CREATE TABLE dbo.Products
 (
@@ -79,50 +82,48 @@ CREATE TABLE dbo.ProductBarcodes
     Barcode NVARCHAR(50) NOT NULL,
     IsActive BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsActive DEFAULT (1),
     CreatedAt DATETIME2 NULL CONSTRAINT DF_ProductBarcodes_CreatedAt DEFAULT (SYSUTCDATETIME()),
-    -- العمود موجود والفهرس غائب: حالة ما بعد تشغيل جزئي. التوأم في دفعة
-    -- واحدة لا يستطيع الإشارة لعمود يضيفه هو نفسه (سلوك SQL Server قائم).
     IsGenerated BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsGenerated DEFAULT (0)
 );
-INSERT INTO dbo.Products (Name, Unit) VALUES (N'legacy-p', N'قطعة');
-INSERT INTO dbo.ProductUnits (ProductId, Name, IsBase) VALUES (1, N'قطعة', 1);
+INSERT INTO dbo.Products (Name, Unit) VALUES (N'legacy-p', N'piece');
+INSERT INTO dbo.ProductUnits (ProductId, Name, IsBase) VALUES (1, N'piece', 1);
 INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VALUES
-    (1, 1, N'S26010100001', 1),   -- صارم وتاريخ صالح → يُوسم
-    (1, 1, N's26010199999', 0),   -- s صغيرة → لا
-    (1, 1, N'S26023000001', 0),   -- 30 شباط → لا
-    (1, 1, N'S2601010000¹', 0),   -- رقم علوي → لا
-    (1, 1, N'6281002123450', 0);  -- خارجي → لا";
+    (1, 1, N'S26010100001', 1),   -- strict legacy shape+valid date, but UNCLASSIFIED -> must stay 0
+    (1, 1, N's26010199999', 0),   -- lowercase s -> not strict
+    (1, 1, N'S26023000001', 0),   -- impossible date -> not strict
+    (1, 1, N'S2601010000¹', 0),  -- non-ASCII digit -> not strict
+    (1, 1, N'6281002123450', 0);  -- external -> not strict";
 
-    // ═══ 1) القاعدة النقية: ASCII فقط + تاريخ yyMMdd صالح ═══
+    // --- 1) Predicate: strict ASCII shape + valid yyMMdd (candidate signal only) ---
 
     [Theory]
-    [InlineData("S26010100001", true)]  // إرثي فعلي
-    [InlineData("S24022900001", true)]  // 29 شباط في سنة كبيسة
-    [InlineData("S00022900001", true)]  // 2000 كبيسة
-    [InlineData("S26130100001", false)] // شهر 13
-    [InlineData("S26000100001", false)] // شهر 00
-    [InlineData("S26023000001", false)] // 30 شباط
-    [InlineData("S99022900001", false)] // 2099 غير كبيسة (وليس 1999)
-    [InlineData("s26010100001", false)] // s صغيرة
-    [InlineData("S2601010000¹", false)] // رقم علوي
-    [InlineData("6281002123450", false)] // EAN مصنع
-    [InlineData("S2601010000", false)]  // 11 خانة
-    [InlineData("S260101000012", false)] // 13 خانة
-    [InlineData("X26010100001", false)] // بادئة أخرى
+    [InlineData("S26010100001", true)]  // valid strict candidate
+    [InlineData("S24022900001", true)]  // leap day
+    [InlineData("S00022900001", true)]  // 2000 leap day
+    [InlineData("S26130100001", false)] // month 13
+    [InlineData("S26000100001", false)] // month 00
+    [InlineData("S26023000001", false)] // Feb 30
+    [InlineData("S99022900001", false)] // 2099 not leap year (and outside 2000..2099 leap rule as written? actually 2099 not leap)
+    [InlineData("s26010100001", false)] // lowercase s
+    [InlineData("S2601010000¹", false)] // non-ASCII digit (superscript)
+    [InlineData("6281002123450", false)] // EAN
+    [InlineData("S2601010000", false)]  // 11 chars
+    [InlineData("S260101000012", false)] // 13 chars
+    [InlineData("X26010100001", false)] // wrong prefix
     [InlineData("", false)]
     [InlineData(null, false)]
     public void IsLegacyInternalCode_RequiresAsciiAndValidDate(string? barcode, bool expected)
         => Assert.Equal(expected, clsInternalBarcodePolicy.IsLegacyInternalCode(barcode));
 
-    // ═══ 2) السكربت: الصالح فقط يُوسم، والقيم لا تُعاد كتابتها، وإعادة التشغيل noop ═══
+    // --- 2) Migration: NO auto-classification; values preserved; rerun no-op ---
 
     [Fact]
-    public void Script_ClassifiesOnlyStrictAsciiWithValidDate_AndNeverRewritesValues()
+    public void Script_DoesNotAutoClassify_StrictLookalikes_AndNeverRewritesValues()
     {
         SafeDropScratchDatabase();
         try
         {
             CreateScratchDatabase();
-            int valid = InsertRow("S26010100001");
+            int validLooking = InsertRow("S26010100001"); // strict shape+valid date, but UNCLASSIFIED
             int feb30 = InsertRow("S26023000001");
             int month13 = InsertRow("S26130100001");
             int lowerS = InsertRow("s26010100001");
@@ -132,16 +133,13 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
             int otherPrefix = InsertRow("X26010100001");
 
             ExecuteBatches(Upgrade25Script);
+            ExecuteBatches(Upgrade25Script); // rerun: must be a no-op, no 2601
 
-            Assert.Equal(1, GeneratedFlag(valid));
-            foreach (int id in new[] { feb30, month13, lowerS, superscript, external, shortCode, otherPrefix })
+            foreach (int id in new[] { validLooking, feb30, month13, lowerS, superscript, external, shortCode, otherPrefix })
                 Assert.Equal(0, GeneratedFlag(id));
 
-            // إعادة التشغيل: idempotent، ولا قيمة باركود تغيّرت
-            ExecuteBatches(Upgrade25Script);
-
-            Assert.Equal(1, CountGenerated());
-            Assert.Equal("S26010100001", BarcodeOf(valid));
+            Assert.Equal(0, CountGenerated());
+            Assert.Equal("S26010100001", BarcodeOf(validLooking));
             Assert.Equal("S26023000001", BarcodeOf(feb30));
             Assert.Equal("S26130100001", BarcodeOf(month13));
             Assert.Equal("s26010100001", BarcodeOf(lowerS));
@@ -149,7 +147,6 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
             Assert.Equal("6281002123450", BarcodeOf(external));
             Assert.Equal("S2601010000", BarcodeOf(shortCode));
             Assert.Equal("X26010100001", BarcodeOf(otherPrefix));
-            Assert.Equal(0, GeneratedFlag(lowerS));
         }
         finally
         {
@@ -157,26 +154,28 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
         }
     }
 
-    // ═══ 3) preflight: شبيه خارجي مكرر لا يُجهض (كان يُجهض قبل التقوية) ═══
-
     [Fact]
-    public void Script_DoesNotAbort_OnDuplicateExternalLookalikes()
+    public void Script_DoesNotAbort_OnDuplicateUnclassifiedLookalikes_StrictAndNonStrict()
     {
         SafeDropScratchDatabase();
         try
         {
             CreateScratchDatabase();
+            int strictA = InsertRow("S26010100001"); // strict shape+valid date, unclassified duplicate
+            int strictB = InsertRow("S26010100001");
             InsertRow("s26010100001");
-            InsertRow("s26010100001"); // متطابقان بترتيب CI + كان LIKE الشكلي يلتقطهما
-            InsertRow("S2601010000¹");
-            InsertRow("S2601010000¹");
+            InsertRow("s26010100001");
+            InsertRow("S2601010000A1");
+            InsertRow("S2601010000A1");
             InsertRow("6281002123450");
             InsertRow("6281002123450");
 
-            ExecuteBatches(Upgrade25Script); // لا يرمي
+            ExecuteBatches(Upgrade25Script); // must NOT abort
 
             Assert.Equal(0, CountGenerated());
-            Assert.Equal(6, CountRows());
+            Assert.Equal(0, GeneratedFlag(strictA));
+            Assert.Equal(0, GeneratedFlag(strictB));
+            Assert.Equal(8, CountRows());
         }
         finally
         {
@@ -184,17 +183,15 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
         }
     }
 
-    // ═══ 4) preflight: تكرار إرثي حقيقي يُجهض 51025 ويسمّي القيمة والمعرفين ═══
-
     [Fact]
-    public void Script_StillAborts_OnTrueDuplicateLegacyCodes()
+    public void Script_Aborts_51025_OnDuplicateAlreadyGeneratedValues_NamingIds()
     {
         SafeDropScratchDatabase();
         try
         {
-            CreateScratchDatabase();
-            int first = InsertRow("S26010100001");
-            int second = InsertRow("S26010100001");
+            CreateScratchDatabase(withIsGenerated: true);
+            int first = InsertRow("S26010100001", isGenerated: true);
+            int second = InsertRow("S26010100001", isGenerated: true);
 
             var ex = Assert.Throws<SqlException>(() => ExecuteBatches(Upgrade25Script));
 
@@ -202,9 +199,9 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
             Assert.Contains("S26010100001", ex.Message);
             Assert.Contains("#" + first, ex.Message);
             Assert.Contains("#" + second, ex.Message);
-            // preflight قبل الـbackfill: لا صف وُسم
-            Assert.Equal(0, GeneratedFlag(first));
-            Assert.Equal(0, GeneratedFlag(second));
+            // preflight happens before index creation; existing metadata unchanged
+            Assert.Equal(1, GeneratedFlag(first));
+            Assert.Equal(1, GeneratedFlag(second));
         }
         finally
         {
@@ -212,10 +209,8 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
         }
     }
 
-    // ═══ 5) الموسومة سلفًا تبقى كما هي (لا 1→0 ولا إعادة كتابة قيمة) ═══
-
     [Fact]
-    public void Script_PreservesAlreadyGeneratedRows_OnRerun()
+    public void Script_PreservesAlreadyGeneratedRows_NeverFlipsToZero_OnRerun()
     {
         SafeDropScratchDatabase();
         try
@@ -223,16 +218,17 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
             CreateScratchDatabase(withIsGenerated: true);
             int taggedLegacy = InsertRow("S25010100001", isGenerated: true);
             int taggedExternal = InsertRow("X-EXTERNAL-1", isGenerated: true);
-            int untaggedLegacy = InsertRow("S26010100001");
+            int untaggedLegacy = InsertRow("S26010100001"); // strict lookalike but unclassified
 
             ExecuteBatches(Upgrade25Script);
             ExecuteBatches(Upgrade25Script);
 
             Assert.Equal(1, GeneratedFlag(taggedLegacy));
             Assert.Equal(1, GeneratedFlag(taggedExternal));
-            Assert.Equal(1, GeneratedFlag(untaggedLegacy));
+            Assert.Equal(0, GeneratedFlag(untaggedLegacy)); // no auto-classification
             Assert.Equal("S25010100001", BarcodeOf(taggedLegacy));
             Assert.Equal("X-EXTERNAL-1", BarcodeOf(taggedExternal));
+            Assert.Equal("S26010100001", BarcodeOf(untaggedLegacy));
         }
         finally
         {
@@ -240,22 +236,26 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
         }
     }
 
-    // ═══ 6) إعادة تشغيل فوق تكرار موسوم سلفًا: 51025 واضح بدل 2601 ═══
-
     [Fact]
-    public void Script_AbortsLoudly_51025_OnDuplicateAlreadyGeneratedRows_InsteadOf2601()
+    public void Script_Rerun_AfterIndexExists_DoesNotReclassifyAndDoesNotFail2601()
     {
         SafeDropScratchDatabase();
         try
         {
             CreateScratchDatabase(withIsGenerated: true);
-            InsertRow("S26010100001", isGenerated: true);
-            InsertRow("S26010100001", isGenerated: true);
+            int generated = InsertRow("S26010100001", isGenerated: true);
+            ExecuteBatches(Upgrade25Script); // creates index
 
-            var ex = Assert.Throws<SqlException>(() => ExecuteBatches(Upgrade25Script));
+            int duplicateUnclassified = InsertRow("S26010100001", isGenerated: false); // would conflict only if misclassified
 
-            Assert.Equal(51025, ex.Number); // وليس 2601 من CREATE UNIQUE INDEX
-            Assert.Contains("S26010100001", ex.Message);
+            ExecuteBatches(Upgrade25Script); // rerun must not reclassify, must not 2601
+            ExecuteBatches(Upgrade25Script);
+
+            Assert.Equal(1, GeneratedFlag(generated));
+            Assert.Equal(0, GeneratedFlag(duplicateUnclassified));
+            Assert.Equal("S26010100001", BarcodeOf(generated));
+            Assert.Equal("S26010100001", BarcodeOf(duplicateUnclassified));
+            Assert.Equal(1, CountGenerated());
         }
         finally
         {
@@ -263,16 +263,16 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
         }
     }
 
-    // ═══ 7) التوأم التشغيلي: نفس المعيار عبر EnsureProductBarcodesSchemaSql ═══
-
     [Fact]
-    public void TwinEnsure_ClassifiesSameStrictSet_AndIgnoresLookalikes()
+    public void TwinEnsure_Conservative_NoAutoTag_PreservesExplicitTag_CreatesIndex()
     {
         SafeDropScratchDatabase();
         try
         {
             ExecuteBatches($"CREATE DATABASE [{_scratchDbName}];", master: true);
             ExecuteBatches(MinimalTwinSchemaSql);
+            // Add an explicitly-tagged row to prove preservation.
+            ExecuteBatches("INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive, IsGenerated) VALUES (1, 1, N'S25010100999', 1, 1);");
 
             using (var cn = new SqlConnection(ScratchConnectionString))
             {
@@ -281,14 +281,22 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
                 cmd.CommandText = clsProductService.EnsureProductBarcodesSchemaSql;
                 cmd.CommandTimeout = 120;
                 cmd.ExecuteNonQuery();
-                cmd.ExecuteNonQuery(); // إعادة التشغيل noop
+                cmd.ExecuteNonQuery(); // idempotent
             }
 
-            Assert.Equal(1, GeneratedFlagByBarcode("S26010100001"));
+            Assert.Equal(0, GeneratedFlagByBarcode("S26010100001")); // strict lookalike, unclassified -> stays 0
             Assert.Equal(0, GeneratedFlagByBarcode("s26010199999"));
             Assert.Equal(0, GeneratedFlagByBarcode("S26023000001"));
             Assert.Equal(0, GeneratedFlagByBarcode("S2601010000¹"));
             Assert.Equal(0, GeneratedFlagByBarcode("6281002123450"));
+            Assert.Equal(1, GeneratedFlagByBarcode("S25010100999")); // explicit tag preserved
+
+            // index exists
+            using var cn2 = new SqlConnection(ScratchConnectionString);
+            cn2.Open();
+            using var cmd2 = cn2.CreateCommand();
+            cmd2.CommandText = "SELECT COUNT(*) FROM sys.indexes WHERE name = N'UQ_ProductBarcodes_Barcode_Generated' AND object_id = OBJECT_ID(N'dbo.ProductBarcodes')";
+            Assert.Equal(1, Convert.ToInt32(cmd2.ExecuteScalar()));
         }
         finally
         {
@@ -296,30 +304,49 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
         }
     }
 
-    // ═══ 8) إعادة تشغيل بعد قيام الفهرس: لا 2601 ولا إعادة تصنيف لصف غير موسوم ═══
-
     [Fact]
-    public void Script_Rerun_AfterIndexExists_DoesNotReclassifyUnmarkedDuplicate_No2601()
+    public void ReconcileScript_OnlyExplicitId_BecomesGenerated_AndRejectsUnsafeCases()
     {
         SafeDropScratchDatabase();
         try
         {
-            CreateScratchDatabase();
-            int generated = InsertRow("S26010100001");
-            ExecuteBatches(Upgrade25Script); // أول تشغيل: وسم + إنشاء الفهرس
+            CreateScratchDatabase(withIsGenerated: true);
+            int candidateA = InsertRow("S26010100001", isGenerated: false); // strict valid candidate
+            int candidateB = InsertRow("S26010100002", isGenerated: false); // another candidate, must stay 0
+            int alreadyTagged = InsertRow("S26010100003", isGenerated: true);
+            int nonStrict = InsertRow("S26023000001", isGenerated: false); // invalid date
+            int colliding = InsertRow("S26010100999", isGenerated: false);
+            int existingGenerated = InsertRow("S26010100999", isGenerated: true); // collides with colliding
 
-            // صف جديد غير موسوم بنفس القيمة: الفهرس المُرشَّح (WHERE IsGenerated = 1)
-            // لا يراه فالإدراج مسموح — والـbackfill خارج الحارس كان سيوسمه
-            // فينتهك الفهرس الفريد بـ2601 عند إعادة التشغيل.
-            int duplicate = InsertRow("S26010100001");
+            // Successful explicit reconcile of candidateA only.
+            ExecuteBatches(ReconcileScriptWithId(candidateA));
+            Assert.Equal(1, GeneratedFlag(candidateA));
+            Assert.Equal(0, GeneratedFlag(candidateB));
+            Assert.Equal(1, GeneratedFlag(alreadyTagged));
+            Assert.Equal(0, GeneratedFlag(nonStrict));
+            Assert.Equal(0, GeneratedFlag(colliding));
+            Assert.Equal(1, GeneratedFlag(existingGenerated));
 
-            ExecuteBatches(Upgrade25Script); // إعادة التشغيل: يجب ألا ترمي
+            // Refuse already-tagged.
+            var exTagged = Assert.Throws<SqlException>(() => ExecuteBatches(ReconcileScriptWithId(alreadyTagged)));
+            Assert.Contains("already IsGenerated=1", exTagged.Message);
 
-            Assert.Equal(1, GeneratedFlag(generated));
-            Assert.Equal(0, GeneratedFlag(duplicate)); // لم يُعد تصنيفه
-            Assert.Equal("S26010100001", BarcodeOf(generated));
-            Assert.Equal("S26010100001", BarcodeOf(duplicate));
-            Assert.Equal(1, CountGenerated());
+            // Refuse non-strict.
+            var exNonStrict = Assert.Throws<SqlException>(() => ExecuteBatches(ReconcileScriptWithId(nonStrict)));
+            Assert.Contains("not a strict legacy candidate", exNonStrict.Message);
+
+            // Refuse colliding with existing generated row.
+            var exCollision = Assert.Throws<SqlException>(() => ExecuteBatches(ReconcileScriptWithId(colliding)));
+            Assert.Contains("collides with an existing IsGenerated=1 row", exCollision.Message);
+
+            // Refuse missing id / null guard (script default NULL).
+            var exNull = Assert.Throws<SqlException>(() => ExecuteBatches(ReconcileScriptTemplate));
+            Assert.Contains("must set @ProductBarcodeId", exNull.Message);
+
+            // Values unchanged.
+            Assert.Equal("S26010100001", BarcodeOf(candidateA));
+            Assert.Equal("S26010100002", BarcodeOf(candidateB));
+            Assert.Equal("S26023000001", BarcodeOf(nonStrict));
         }
         finally
         {
@@ -327,7 +354,12 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
         }
     }
 
-    // ═══ أدوات القاعدة المؤقتة (نمط Upgrade23MigrationTests) ═══
+    private string ReconcileScriptWithId(int id)
+        => ReconcileScriptTemplate.Replace(
+            "DECLARE @ProductBarcodeId int = NULL; -- e.g. 12345",
+            $"DECLARE @ProductBarcodeId int = {id}; -- explicit test id");
+
+    // --- helpers (isolated scratch DB only) ---
 
     private void CreateScratchDatabase(bool withIsGenerated = false)
     {
@@ -357,7 +389,6 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
             ("@id", productBarcodeId));
 
     private int GeneratedFlagByBarcode(string barcode) =>
-        // BIN2: التصنيف الصارم يميّز ¹ عن 1 بينما ترتيب القاعدة يساويهما
         ReadInt("SELECT IsGenerated FROM dbo.ProductBarcodes WHERE Barcode COLLATE Latin1_General_BIN2 = @b",
             ("@b", barcode));
 
@@ -425,12 +456,9 @@ INSERT INTO dbo.ProductBarcodes (ProductId, ProductUnitId, Barcode, IsActive) VA
         return batches;
     }
 
-    /// <summary>نمط أسماء قواعد الاختبار الحصري — نفس بوابة الـfixture.</summary>
     [System.Text.RegularExpressions.GeneratedRegex(@"^SaylCogsTest(_[0-9a-fA-F]{32})?$")]
     private static partial System.Text.RegularExpressions.Regex Regex_SafeTestDbName();
 
-    /// <summary>إسقاط القاعدة المؤقتة: حاجز النمط أولًا ثم التحقق من الوجود
-    /// باراميتر قبل أي أمر إتلاف.</summary>
     private void SafeDropScratchDatabase()
     {
         if (!Regex_SafeTestDbName().IsMatch(_scratchDbName))
