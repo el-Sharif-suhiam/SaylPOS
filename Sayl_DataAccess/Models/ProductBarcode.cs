@@ -9,9 +9,11 @@ namespace Sayl.Core.Models;
 /// البادئة (NVARCHAR لا INT). الرمز النشط لا يظهر على منتجَين اثنين
 /// (فهرس فريد مُرشَّح على IsActive = 1)، وProducts.Barcode مرآة
 /// كتابة-عبر للرمز النشط صاحب أدنى ProductBarcodeId.
-/// Upgrade_25: IsGenerated يميّز الرمز المولَّد آليًا (سياسة 4→8 أرقام)
-/// — صفه محجوز دائمًا (لا يُحذف ولا يُعاد رمزه) عبر فهرس فريد مُرشَّح
-/// WHERE IsGenerated = 1 يضمن ألّا يتكرر رمز داخلي مطلقًا.
+/// Upgrade_25: IsGenerated يميّز الرمز المولَّد آليًا (تاريخيًا)؛
+/// السياسة الحالية (Upgrade_26) رمز 12 خانة رقمية YYYYMMNNNNNN
+/// (YYYYMM توقيت المتجر المحلي + تسلسل شهري NNNNNN بسقف 999999)
+/// — صف IsGenerated محجوز دائمًا (لا يُحذف ولا يُعاد رمزه) عبر فهرس فريد
+/// مُرشَّح WHERE IsGenerated = 1 يضمن ألّا يتكرر رمز داخلي مطلقًا.
 /// </summary>
 public partial class ProductBarcode
 {
@@ -27,8 +29,9 @@ public partial class ProductBarcode
 
     public DateTime CreatedAt { get; set; }
 
-    /// <summary>الرمز مولَّد آليًا (سياسة 4→8 أرقام): حجز دائم — لا حذف
-    /// صفه ولا إعادة استخدام رمزه حتى بعد تعطيل الباركود أو منتجه.</summary>
+    /// <summary>الرمز مولَّد آليًا (Upgrade_26: 12 خانة رقمية YYYYMMNNNNNN؛
+    /// Upgrade_25 IsGenerated تاريخيًا): حجز دائم — لا حذف صفه ولا إعادة
+    /// استخدام رمزه حتى بعد تعطيل الباركود أو منتجه.</summary>
     public bool IsGenerated { get; set; }
 
     public virtual Product Product { get; set; } = null!;
