@@ -98,9 +98,7 @@ All backend services are implemented. Remaining work is listed in TASK.md.
   (historical shape `^S\d{11}$`, 12 chars; strict classification = uppercase ASCII
   `S` + 11 ASCII digits under binary collation + valid `yyMMdd` date,
   `clsInternalBarcodePolicy.IsLegacyInternalCode`; `IsGenerated` stored metadata
-  remains authoritative) historical-only, backfilled `IsGenerated` only when strict,
-  reserved, never reissued; **`Upgrade_25` `4→8`-digit policy historical, superseded
-  by `Upgrade_26`**).
+  remains authoritative) historical-only; Upgrade_25 NEVER auto-classifies by appearance (shape+valid-date is only a human-review candidate signal, not proof of provenance). Unclassified lookalikes remain `IsGenerated = 0` and stay usable; existing `IsGenerated = 1` rows are preserved. Reconcile only by explicit `ProductBarcodeId` (see `docs/database/Inspect_LegacyBarcodeClassification.sql` / `Reconcile_LegacyBarcodeClassification.sql`). Never reissued; **`Upgrade_25` `4–8`-digit policy historical, superseded by `Upgrade_26`**).
 - `Expenses`, `POSSessions`, `CashMovements`, `Settings` (key/value, incl.
   `FiscalYearStart`/`FiscalYearClosedOn`/`TaxPercent`/`DefaultCreditLimit`),
   `SystemLogs` (audit), `CreditApprovals` (one manager approval per over-limit

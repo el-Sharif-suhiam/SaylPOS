@@ -68,9 +68,10 @@ ProductUnits (1) ──(∞)── ProductBarcodes (composite FK)
   / `clsInternalBarcodePolicy`, `Upgrade_26`; `IsGenerated` authoritative; capacity
   999999/month; `BarcodeNumberCounters` + `sp_getapplock` `BarcodeNumber:YYYYMM`).
   **Legacy `S + yyMMdd + 5 digit`** (historical shape `^S\d{11}$`, 12-char)
-  codes are historical-only; strict classification = uppercase ASCII `S` + 11 ASCII
-  digits under binary collation + valid `yyMMdd` date, and only those are backfilled
-  `IsGenerated` (stored metadata remains authoritative); kept reserved, never reissued;
+  codes are historical-only. Strict shape+valid `yyMMdd` date is only a candidate
+  signal (not proof of provenance); Upgrade_25 never auto-classifies. `IsGenerated`
+  stored metadata is authoritative; unclassified rows remain `IsGenerated=0`; existing
+  `IsGenerated=1` rows are preserved. Manual reconciliation is explicit-id only; never reissued;
   `Upgrade_25`'s `4→8` policy is historical/superseded. No cascades anywhere:
   barcode history is never deleted through a unit or product.
 - `Batches` — `UQ_Batches_Product_Batch` (ProductId, BatchNumber). `UnitCost`

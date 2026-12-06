@@ -120,11 +120,14 @@ Concurrency-critical rules are enforced twice: in the service layer (transaction
   is guaranteed by `UQ_ProductBarcodes_Barcode_Generated` (`WHERE IsGenerated = 1`,
   independent of `IsActive`; a generated code is a permanent
   reservation, never reissued; `IsGenerated` is authoritative). Legacy
-  `S + yyMMdd + 5 digit` internal codes are historical-only: backfilled as
-  `IsGenerated` only when strictly ASCII (`S` + 11 digits under binary collation)
-  **and** the `yyMMdd` date is valid; kept reserved, never newly issued.
-  Lookalikes (lowercase `s`, non-ASCII digits, impossible dates) are never
-  classified as internal.
+  `S + yyMMdd + 5 digit` internal codes are historical-only (historical generator
+  shape: `S + yyMMdd + 5 digits`). Shape+valid-date is only a candidate signal for
+  human review; it does NOT prove internal provenance. `Upgrade_25` never
+  auto-classifies by appearance: unclassified lookalikes remain `IsGenerated = 0`
+  (ordinary manual barcode records) and stay usable; existing `IsGenerated = 1`
+  rows are preserved. Humans reconcile only by explicit `ProductBarcodeId` using
+  `docs/database/Inspect_LegacyBarcodeClassification.sql` (read-only report) and
+  `docs/database/Reconcile_LegacyBarcodeClassification.sql` (manual, explicit-id only).
   `Upgrade_25`'s own historical short-length escalating policy (`4→8` digits)
   is superseded by `Upgrade_26`.
 
@@ -198,7 +201,7 @@ All scripts live in the repository root and run with `sqlcmd`, for example:
 | `Upgrade_22_QuantityColumnsDecimal.sql` | Older databases: quantity columns INT → DECIMAL(10,3) (fractional quantities); runs under `sp_getapplock` `Upgrade22QuantityColumns`. |
 | `Upgrade_23_ProductBarcodes.sql` | Older databases: `ProductBarcodes` table plus legacy `Products.Barcode` migration. |
 | `Upgrade_24_BarcodeUnitIntegrity.sql` | Older databases: composite FK so a barcode can only point at a unit of its own product. |
-| `Upgrade_25_InternalBarcodePolicy.sql` | Older databases: internal-barcode generation policy — `IsGenerated` permanent reservations + filtered unique generated-code index `UQ_ProductBarcodes_Barcode_Generated`; legacy `S + yyMMdd + 5 digit` rows are backfilled as generated only when strictly ASCII (`S` + 11 digits under binary collation) **and** `yyMMdd` is a valid date; the preflight aborts `51025` on duplicates inside the would-be-generated set (compared with the index collation) instead of failing on a duplicate key. **Historical:** its own `4→8`-digit escalating allocation policy is superseded by `Upgrade_26`. |
+| `Upgrade_25_InternalBarcodePolicy.sql` | Older databases: internal-barcode reservation policy — adds `IsGenerated` (permanent reservation marker) + filtered unique index `UQ_ProductBarcodes_Barcode_Generated` (`WHERE IsGenerated = 1`) + lookup index. **Conservative:** never auto-classifies by barcode appearance (shape+valid-date is not proof of provenance); preserves every barcode value and existing `IsGenerated` metadata; unclassified legacy rows remain `IsGenerated=0`. Preflight considers ONLY rows already `IsGenerated=1` and aborts `51025` naming both ids on true duplicates (compared with the column/index collation). Re-run is a no-op for classification (index-absence guard); it does not reclassify. Manual reconciliation is explicit-id only (see `docs/database/Inspect_LegacyBarcodeClassification.sql` / `Reconcile_LegacyBarcodeClassification.sql`). **Historical:** its own `4→8`-digit escalating allocation policy is superseded by `Upgrade_26`. |
 | `Upgrade_26_MonthlyBarcodeSequence.sql` | Older databases: monthly internal barcode sequence (`BarcodeNumberCounters` — one counter row per store-local month `YYYYMM`, capacity 999999, shared across all terminals). |
 
 In addition, the application applies idempotent schema upgrades automatically at
