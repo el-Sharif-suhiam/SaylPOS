@@ -20,11 +20,25 @@ All backend services are implemented. Remaining work is listed in TASK.md.
 - **Authorization lives at the service boundary.** The UI hides unauthorized screens
   (cosmetic only); every state-changing service operation checks the actor's role
   bitmask via `clsPermissions.GetUserRoleValueAsync` + `AppPermissions.Has`.
-- **Time convention:** all transactional timestamps are written in UTC
-  (`DateTime.UtcNow` in EF, `GETUTCDATE()` in raw SQL). The "shop day" is
-  `Common.Utils.ProgramClock` = UTC + 3 (fixed offset) — shared by FEFO expiry, daily
-  reports, payment dates, and fiscal boundaries. Never use `ToLocalTime()` or
-  `GETDATE()` in new code.
+- **Time convention (reconciled — current policy):** all transactional timestamps
+  are written in UTC. Server-captured UTC stamps use SQL Server `SYSUTCDATETIME()`
+  (`clsStoreClockService.GetUtcNowAsync(db)` reads `SYSUTCDATETIME()`; schema
+  `DEFAULT (SYSUTCDATETIME())`, Upgrade_15; `clsInvoiceNumberGenerator`,
+  `BarcodeNumberCounters.LastUpdatedAtUtc`, etc.); EF client-side stamps use
+  `DateTime.UtcNow`. A few legacy raw-SQL sites use `GETUTCDATE()` (same UTC
+  clock); **new raw SQL uses `SYSUTCDATETIME()`**. **No `GETDATE()`.** Never use
+  `ToLocalTime()`. The "shop day" is `Common.Utils.ProgramClock` +
+  `clsStoreClockService` reading the **stored store timezone `StoreTimeZoneId`**
+  (written by the host at startup; terminals read-only; `TimeZoneInfo.Local.Id`;
+  dynamic Windows/DST rules; **no fixed UTC + 3 / no fixed offset**; not the
+  machine's local time zone; **fail-closed** `ClockNotInitializedException` /
+  `StoreClockInitializationException` before store-clock startup; business `DATE`
+  columns keep store-local meaning) — shared by FEFO expiry, daily reports,
+  payment dates, and fiscal boundaries. **The monthly internal-barcode period
+  `YYYYMM` is store-local, not UTC+3** (`clsStoreClockService.GetStoreToday`;
+  `clsInternalBarcodePolicy.FormatPeriod`; `BarcodeNumber:YYYYMM`; `Upgrade_26`).
+  **Do not break the `Upgrade_09..26` schema chain** (this section must not remove
+  the `Upgrade_09..26` idempotent migrations; see §4).
 - **Stored procedures: none exist.** The schema contains tables, indexes, and CHECK
   constraints only. Data-level logic (raw atomic SQL, `sp_getapplock`, CAS
   transitions) stays as-is unless a demonstrated defect requires change.
@@ -66,10 +80,24 @@ All backend services are implemented. Remaining work is listed in TASK.md.
   alternative-unit prices are derived at read time from the product's base price —
   base × factor — and legacy `PricePerUnit` values are never written or read) and
   `ProductBarcodes` (multiple barcodes per product, each bound to a product unit by a
-  composite FK; `IsGenerated` internal codes are permanent reservations — new codes
-  follow the monthly sequence `YYYYMMNNNNNN` allocated from the per-month
-  `BarcodeNumberCounters` row under a `BarcodeNumber:YYYYMM` transaction app lock,
-  capacity 999999/month; legacy `S…` codes stay reserved as ever).
+  composite FK; **`IsGenerated` authoritative**; internal codes are permanent
+  reservations guarded by `UQ_ProductBarcodes_Barcode_Generated`
+  (`WHERE IsGenerated = 1`, independent of `IsActive`, never reissued); manual
+  `UQ_ProductBarcodes_Barcode_Active` (`WHERE IsActive=1`, reuse of a deactivated
+  non-generated value; `UQ_ProductBarcodes_Product_Barcode`); generated form
+  **`YYYYMMNNNNNN`** = store-local `YYYYMM` + 6-digit `NNNNNN`, 12 digits,
+  `clsProductService.GenerateInternalBarcodeAsync`/`clsInternalBarcodePolicy`,
+  `Upgrade_26`, `clsProductService.EnsureProductBarcodesSchemaAsync`
+  (`Upgrade23ProductBarcodes`, `@LockTimeout=60000`, separate startup); allocated
+  from the per-month `BarcodeNumberCounters` row (`Period`, `LastNumber` = **last
+  allocated, not a count**, 0..999999 `CK_...`, `LastUpdatedAtUtc`
+  `SYSUTCDATETIME()`, `@LockTimeout=60000`, `@LockOwner='Transaction'`; lock taken
+  in C# + inside the SQL batch; counter update + `IsGenerated=1` insert one
+  transaction; rollback rolls back counter; capacity 999999/month, explicit error;
+  **store-local `YYYYMM`, not UTC+3**; `BarcodeNumber:YYYYMM`); **legacy `S + yyMMdd + 5 digit`** (`S + 11 digits`,
+  `^S\d{11}$`, `clsInternalBarcodePolicy.IsLegacyInternalCode`, `IsGenerated`)
+  historical-only, backfilled `IsGenerated`, reserved, never reissued; **`Upgrade_25`
+  `4→8`-digit policy historical, superseded by `Upgrade_26`**).
 - `Expenses`, `POSSessions`, `CashMovements`, `Settings` (key/value, incl.
   `FiscalYearStart`/`FiscalYearClosedOn`/`TaxPercent`/`DefaultCreditLimit`),
   `SystemLogs` (audit), `CreditApprovals` (one manager approval per over-limit

@@ -293,7 +293,7 @@ CREATE TABLE ProductBarcodes
     Barcode NVARCHAR(50) NOT NULL,           -- نص يحفظ الأصفار البادئة
     IsActive BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsActive DEFAULT (1),
     CreatedAt DATETIME2 CONSTRAINT DF_ProductBarcodes_CreatedAt DEFAULT (SYSUTCDATETIME()),
-    -- Upgrade_25: علم الحجز الدائم للرمز المولَّد آليًا (سياسة 4→8 أرقام) —
+    -- Upgrade_25: علم الحجز الدائم للرمز المولَّد آليًا (4→8 أرقام تاريخية؛ السياسة الحالية Upgrade_26: رمز 12 خانة رقمية YYYYMMNNNNNN) —
     -- صف الرمز الداخلي لا يُحذف ولا يُعاد رمزه حتى بعد تعطيل الباركود أو منتجه
     IsGenerated BIT NOT NULL CONSTRAINT DF_ProductBarcodes_IsGenerated DEFAULT (0),
 

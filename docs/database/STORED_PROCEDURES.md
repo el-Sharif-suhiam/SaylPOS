@@ -21,17 +21,39 @@ data-level logic outside EF Core LINQ:
 | Batch quantity increase | `UPDATE Batches SET BatchQuantity = BatchQuantity + @q WHERE BatchId = @id` | `clsStockService`, `clsPurchaseService` |
 | Batch quantity decrease (guarded) | `UPDATE Batches SET BatchQuantity = BatchQuantity - @q WHERE BatchId = @id AND BatchQuantity >= @q` | `clsStockService.TransferBatchAsync` |
 | Weighted-average cost merge | `UPDATE Batches SET UnitCost = CASE ... END` (quantity-weighted average, null-preserving) | `clsStockService`, `clsPurchaseService` |
-| Inventory increase / decrease | `UPDATE Inventory SET QuantityAvailable = QuantityAvailable + @q, UpdatedAt = GETUTCDATE() ...` | `clsStockService`, `clsPurchaseService` |
+| Inventory increase / decrease | `UPDATE Inventory SET QuantityAvailable = QuantityAvailable + @q, UpdatedAt = SYSUTCDATETIME() ...` (or `UpdatedAt = <UTC-now parameter>`; legacy raw-SQL uses `GETUTCDATE()`, same UTC clock; never `GETDATE()`) | `clsStockService`, `clsPurchaseService` |
 | Supplier balance increase | `UPDATE Suppliers SET Balance = Balance + @delta` | `clsPurchaseService` |
 | Customer/supplier balance decrease | `ExecuteUpdateAsync` with a floor at zero | `clsPaymentService` |
 | State-transition claims (CAS) | `UPDATE Invoices SET Status = ... WHERE ... AND Status = 'suspended'`; `UPDATE POSSessions SET Status = 'closed' WHERE ... AND Status = 'open'`; fiscal-year `UPDATE Settings ... WHERE SettingValue = @expected` | `clsCheckoutService`, `clsPosSessionService`, `clsFiscalYearService` |
 
+**Time-function consistency.** UTC timestamps everywhere; never `GETDATE()`
+(local time). Server-captured UTC uses **`SYSUTCDATETIME()`** (schema `DEFAULT`s,
+`clsStoreClockService.GetUtcNowAsync`, Upgrade_15, `BarcodeNumberCounters.LastUpdatedAtUtc`,
+`InvoiceNumberCounters.LastUpdatedAtUtc`, `Inventory.UpdatedAt`, `ProductBarcodes.CreatedAt`, …).
+**`GETUTCDATE()`** returns the *same UTC clock*; a few legacy raw-SQL sites use it
+(`clsCheckoutService`, `clsUsersService` `SystemLogs`, etc.) — harmless, but
+**new raw SQL should use `SYSUTCDATETIME()`** for consistency. Historical audit
+references to `GETUTCDATE()` remain accurate. Business `DATE`/`DATETIME` columns
+that carry store-local meaning are not UTC timestamps by design.
+
 ### 2. Application locks (`sp_getapplock`)
 
-- `StockCountSession` — Exclusive, transaction owner: serializes count-session
-  opening (`clsStockCountService.StartSessionAsync`).
-- `StockCountPost` — Exclusive, session owner: serializes count posting and prevents
-  editing count lines during a post (`TryAcquirePostLockAsync`).
+SaylDB has **no stored procedures**; `sp_getapplock` is the built-in SQL Server
+application-lock procedure invoked from raw SQL inside transactions. Current
+named locks (verified against code):
+
+| Resource | Mode | Owner | Timeout | Purpose |
+|---|---|---|---|---|
+| `StockCountSession` | Exclusive | Transaction | 10000 | Serializes count-session opening (`clsStockCountService.StartSessionAsync`) |
+| `StockCountPost` | Exclusive | Session | 10000 | Serializes count posting; prevents editing count lines during a post (`clsStockCountService.TryAcquirePostLockAsync`) |
+| `BarcodeNumber:YYYYMM` | Exclusive | Transaction | 60000 | Monthly internal-barcode allocation (`clsProductService.GenerateInternalBarcodeAsync`, Upgrade_26). `YYYYMM` = **store-local** period; acquired in C# **and** re-taken inside the single SQL allocation batch; per-month counter update + `IsGenerated=1` insert in one transaction; two terminals can never win the same monthly number; rollback rolls back the counter. Backed by `UQ_ProductBarcodes_Barcode_Generated`. **Distinct** from `Upgrade23ProductBarcodes` |
+| `Upgrade23ProductBarcodes` | Exclusive | Transaction | 60000 | Separate **startup schema** lock for `clsProductService.EnsureProductBarcodesSchemaAsync` / `Upgrade_23_ProductBarcodes.sql` (barcode migration + Upgrade_24/25/26 ensures); **not** barcode allocation |
+| `Upgrade22QuantityColumns` | Exclusive | Transaction | 60000 | `clsProductService.EnsureQuantityColumnsDecimalAsync` (Upgrade_22 quantity INT→DECIMAL(10,3)); one transaction; fatal on failure |
+| `Upgrade18GrantPolicy` | Exclusive | Transaction | 10000 | `clsUsersService` / `Upgrade_18_CreditApprovalGrantPolicy.sql` (`Upgrade_18`): burn + audit + `CK_CreditApprovals_GrantPolicy`, one transaction, re-check after lock; lock timeout non-fatal at startup |
+| `Upgrade19InvoiceNumbering` | Exclusive | Transaction | 10000 | `clsUsersService` / `Upgrade_19_AnnualInvoiceNumbering.sql` (`Upgrade_19`); re-check after lock |
+| `InvoiceNumber:YYYY` | Exclusive | Transaction | 10000 | `clsInvoiceNumberGenerator` (`Upgrade_19`): shared annual `INV-YYYY-NNNNNN` sequence; `InvoiceNumberCounters`; must be inside an active transaction |
+| `PayrollGenerate` | Exclusive | Transaction | 10000 | `clsPayrollService` payroll generation (idempotent per period; `UQ_PayrollRecords_Employee_Period`) |
+| `ProductBaseUnitRename:{productId}` | Exclusive (rename) / Shared (writers) | Transaction | 10000 | `clsProductBaseUnitLock` (`clsProductService` base-unit rename, `ProductBaseUnitRename`): serializes base-unit rename with invoice/batch/movement/count/reservation writers for a product; per-product; ascending id order to avoid deadlock; `@LockTimeout=10000` |
 
 ### 3. Idempotent schema upgrades (executed at startup)
 
@@ -40,6 +62,23 @@ data-level logic outside EF Core LINQ:
 | `clsUsersService.EnsureSchemaUpgradesAsync` | `EnsureSchemaSql` | Brings older databases up to current columns/constraints |
 | `clsCheckoutService.EnsureReservationSchemaAsync` | `EnsureReservationSchemaSql` | Creates `StockReservations` and migrates existing suspended-invoice reservations |
 | `clsStockCountService.EnsureCountSchemaAsync` | `EnsureCountSchemaSql` | Adds `CountedAt`, `BookQuantityAtCount`, `PostedMovementId`, and the open-count unique index |
+| `clsProductService.EnsureProductUnitsSchemaAsync` | (inline SQL) | Creates `ProductUnits` + base rows; runs before unit-dependent ensures |
+| `clsProductService.EnsureInvoiceItemSnapshotSchemaAsync` | (inline SQL) | Adds invoice/purchase/count-line unit snapshot columns (Upgrade_21); requires `ProductUnits` |
+| `clsProductService.EnsureQuantityColumnsDecimalAsync` | `EnsureQuantityColumnsDecimalSql` | Quantity columns INT→DECIMAL(10,3) (Upgrade_22); `sp_getapplock` `Upgrade22QuantityColumns`; one transaction; **fatal** on failure; runs before any quantity-touching business code |
+| `clsProductService.EnsureProductBarcodesSchemaAsync` | (inline SQL) | `ProductBarcodes` + legacy `Products.Barcode` migration (`Upgrade_23`, `sp_getapplock` `Upgrade23ProductBarcodes`, `@LockTimeout=60000`, one transaction, collision preflight) + `Upgrade_24` composite FK + `Upgrade_25` `IsGenerated`/`UQ_ProductBarcodes_Barcode_Generated`/`IX_ProductBarcodes_Barcode` + `Upgrade_26` `BarcodeNumberCounters`; **fatal** on failure |
+
+Full startup list (`Sayl.UI/Program.cs` `EnsureOwnerSetup`, in order):
+`clsUsersService.EnsureSchemaUpgradesAsync` (includes `Settings` creation +
+`Upgrade_14`, `Upgrade_16`, `Upgrade_18`, `Upgrade_19` embedded),
+`clsCheckoutService.EnsureReservationSchemaAsync` (`StockReservations` creation +
+migration),
+`clsStockCountService.EnsureCountSchemaAsync`,
+`clsProductService.EnsureProductUnitsSchemaAsync`,
+`clsProductService.EnsureInvoiceItemSnapshotSchemaAsync`,
+`clsProductService.EnsureQuantityColumnsDecimalAsync`,
+`clsProductService.EnsureProductBarcodesSchemaAsync`,
+then `clsStoreClockService.InitializeAsync`. (`Upgrade_22`/`Upgrade_23` fatal;
+retried; no `SaylDB.sql` re-run.)
 
 These are `IF NOT EXISTS`-guarded DDL batches — running them repeatedly is safe.
 

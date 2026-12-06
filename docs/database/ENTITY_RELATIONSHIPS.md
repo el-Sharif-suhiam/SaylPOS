@@ -59,11 +59,18 @@ ProductUnits (1) ──(∞)── ProductBarcodes (composite FK)
   to `UQ_ProductUnits_Product_UnitId` on `ProductUnits`: a barcode can only point at
   a unit of its own product (the plain `ProductId` FK and the composite FK coexist).
   Uniqueness: `UQ_ProductBarcodes_Product_Barcode` (per product), one active row per
-  value (`UQ_ProductBarcodes_Barcode_Active`), and one generated row per value
-  regardless of activity (`UQ_ProductBarcodes_Barcode_Generated`) — an internal
-  generated `S…` code is a permanent reservation; deactivating it never frees the
-  value for reissue. No cascades anywhere: barcode history is never deleted through
-  a unit or product.
+  value (`UQ_ProductBarcodes_Barcode_Active` — `WHERE IsActive = 1`; a deactivated
+  *manual* value may be reused), and one generated row per value regardless of
+  activity (`UQ_ProductBarcodes_Barcode_Generated` — `WHERE IsGenerated = 1`) — an
+  internal generated code is a permanent reservation; deactivating it never frees
+  the value for reissue. **Current generated form `YYYYMMNNNNNN`** (store-local
+  `YYYYMM` + 6-digit `NNNNNN`, 12 digits; `clsProductService.GenerateInternalBarcodeAsync`
+  / `clsInternalBarcodePolicy`, `Upgrade_26`; `IsGenerated` authoritative; capacity
+  999999/month; `BarcodeNumberCounters` + `sp_getapplock` `BarcodeNumber:YYYYMM`).
+  **Legacy `S + yyMMdd + 5 digit`** (`S + 11 digits`, `^S\d{11}$`, 12-char)
+  codes are historical-only, backfilled `IsGenerated`, kept reserved, never reissued;
+  `Upgrade_25`'s `4→8` policy is historical/superseded. No cascades anywhere:
+  barcode history is never deleted through a unit or product.
 - `Batches` — `UQ_Batches_Product_Batch` (ProductId, BatchNumber). `UnitCost`
   (nullable) is the per-batch acquisition cost and the source of COGS.
   `IsQuarantined` marks stock that exists but is not sellable.

@@ -52,7 +52,7 @@ flowchart TB
 
 ### 3.1 Data
 
-`SaylDbContext` maps 24 tables to entities in `Sayl.Core.Models`, configures keys,
+`SaylDbContext` maps 29 tables to entities in `Sayl.Core.Models`, configures keys,
 unique/filtered indexes, string lengths, decimal precision and default values, and
 exposes the `OnModelCreatingPartial` hook. It is registered as **scoped** — each
 service operation runs on the scoped context instance of its DI scope.

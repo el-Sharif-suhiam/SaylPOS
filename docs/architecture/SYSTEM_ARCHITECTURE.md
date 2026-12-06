@@ -45,11 +45,11 @@ flowchart TB
     end
 
     subgraph DAL["Sayl.Core.Data - EF Core 10"]
-        CTX["SaylDbContext: 24 DbSets, entities in Sayl.Core.Models"]
+        CTX["SaylDbContext: 29 DbSets, entities in Sayl.Core.Models"]
     end
 
     subgraph DB[("SQL Server - SaylDB")]
-        TABLES["24 tables, filtered unique indexes, CHECK guards, no stored procedures"]
+        TABLES["29 tables, filtered unique indexes, CHECK guards, no stored procedures"]
     end
 
     subgraph COMMON["Common - shared contracts"]
@@ -148,9 +148,23 @@ Notes:
    validated before anything else. Failures distinguish expiry, clock rollback and
    transient validation unavailability; without a valid activation the app exits.
 7. **First-run owner setup** (`EnsureOwnerSetup`):
-   - Idempotent schema upgrades run before any user query
-     (`EnsureSchemaUpgradesAsync`, `EnsureReservationSchemaAsync`,
-     `EnsureCountSchemaAsync`) so older databases are brought up to date.
+   - Idempotent schema upgrades run before any user query, in this order:
+     `EnsureSchemaUpgradesAsync`, `EnsureReservationSchemaAsync`,
+     `EnsureCountSchemaAsync`, `EnsureProductUnitsSchemaAsync`,
+     `EnsureInvoiceItemSnapshotSchemaAsync`, `EnsureQuantityColumnsDecimalAsync`,
+     `EnsureProductBarcodesSchemaAsync`, so older databases are brought up to date.
+     The product-units/snapshot calls run before the unit-dependent ones;
+     `EnsureQuantityColumnsDecimalAsync` (Upgrade_22, `sp_getapplock`
+     `Upgrade22QuantityColumns`) and `EnsureProductBarcodesSchemaAsync`
+     (Upgrade_23 barcode migration + Upgrade_24/25/26; separate
+     `sp_getapplock` `Upgrade23ProductBarcodes`, `@LockTimeout=60000`) are
+     **fatal on failure** (no silent boot on a truncated schema; retried up to
+     6 times, 5 s apart). `EnsureProductBarcodesSchemaAsync` is separate from
+     internal-barcode allocation, which takes `sp_getapplock`
+     `BarcodeNumber:YYYYMM` per store-local month
+     (`clsProductService.GenerateInternalBarcodeAsync`, Upgrade_26).
+     After schema upgrades, `clsStoreClockService.InitializeAsync` runs
+     (store-clock startup is **fail-closed**).
    - With up to 6 retries (5 s apart) it waits for a SQL Server service that may
      still be starting right after installation.
    - If the database has zero active users, `EnsureDefaultAdminAsync` creates the
@@ -219,7 +233,7 @@ Mechanisms in use:
 | Mechanism | Where | Purpose |
 |---|---|---|
 | Serializable transactions | Checkout, sell, adjust, batch transfer, payments, returns, POS session close, stock-count start/post, fiscal close | Prevents read-check-write races (parallel oversell, over-payment, double posting) |
-| `sp_getapplock` named locks | Stock-count open (`StockCountSession`, transaction-owned), post (`StockCountPost`, session-owned), and internal-barcode allocation (`InternalBarcodeAllocation`, Exclusive, transaction-owned) | Serializes stock-count operations and generated-code allocation across requests, terminals, and app restarts |
+| `sp_getapplock` named locks | Stock-count open (`StockCountSession`, transaction-owned), post (`StockCountPost`, session-owned), and internal-barcode allocation (`BarcodeNumber:YYYYMM`, Exclusive, transaction-owned, `@LockTimeout=60000`, per store-local month `YYYYMM`, `clsProductService.GenerateInternalBarcodeAsync`, Upgrade_26; the lock is acquired in C# **and** re-taken inside the single SQL allocation batch; `Upgrade23ProductBarcodes` is a separate startup-schema lock, not barcode allocation) | Serializes stock-count operations and generated-code allocation across requests, terminals, and app restarts; two terminals can never win the same monthly number |
 | Atomic CAS-style UPDATE | Suspended invoice claim (status suspended to completed), POS session close, fiscal-year close, conditional batch decrement | First-writer-wins; concurrent duplicates see zero affected rows and fail safely |
 | Raw SQL atomic increments | `Inventory.QuantityAvailable`, `Batches.BatchQuantity`, `Suppliers.Balance` | Parallel receive/purchase/pay operations never lose increments |
 | Filtered unique indexes | One open POS session per user, one open count line per product, one reservation per (invoice, product), one account per employee, one active row per barcode value, and one generated row per internal barcode (`UQ_ProductBarcodes_Barcode_Generated` — permanent reservation even while deactivated) | Database-level last line of defense |
@@ -262,9 +276,11 @@ Two structural notes (documented limitations):
 - **`Roles.RoleId` is `TINYINT IDENTITY`** (max 255 roles) — a production schema
   follow-up.
 - **Database column defaults are UTC** (`SYSUTCDATETIME()`, Upgrade_15) and all
-  writers also stamp UTC (`DateTime.UtcNow` / `GETUTCDATE()`) — one clock domain
-  across code and defaults. Business `DATE` columns (payment/expiry/fiscal) keep
-  their local business meaning by design.
+  writers also stamp UTC (`clsStoreClockService.GetUtcNowAsync` / `SYSUTCDATETIME()`;
+  `DateTime.UtcNow` for EF client-side stamps; legacy raw-SQL `GETUTCDATE()` is the
+  same UTC clock; never `GETDATE()`) — one clock domain across code and defaults.
+  Business `DATE` columns (payment/expiry/fiscal) keep their local business
+  meaning by design.
 - **No successful RESTORE was exercised in the automated tests** — restore is
   destructive by design, so only its authorization and pre-checks are covered.
 - **Denied authorization attempts are not audited** — authorization failures are

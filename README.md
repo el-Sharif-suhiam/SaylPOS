@@ -94,7 +94,7 @@ flows, and the database schema — lives in the [documentation](#documentation).
 
 ## Database overview
 
-`SaylDB` contains 28 tables — no stored procedures, functions, triggers, or views.
+`SaylDB` contains 29 tables — no stored procedures, functions, triggers, or views.
 Concurrency-critical rules are enforced twice: in the service layer (transactions,
 `sp_getapplock` named locks, CAS-style conditional updates) and by the database itself
 (filtered unique indexes and CHECK constraints). Highlights:
@@ -109,8 +109,21 @@ Concurrency-critical rules are enforced twice: in the service layer (transaction
   `FactorToBase` conversion factors; `ProductBarcodes` binds several barcodes to
   those units. Alternative-unit prices are always derived from the product's base
   price (base × factor) — the same math the checkout bills with — and internal
-  `S…` barcodes are generated under a 4→8-digit escalating policy with a database
-  allocation lock so two terminals can never win the same code.
+  barcodes are generated under the current monthly policy (`Upgrade_26`): a
+  store-local `YYYYMM` period plus a 6-digit sequence `NNNNNN` → `YYYYMMNNNNNN`
+  (12 digits, `clsProductService.GenerateInternalBarcodeAsync`, `clsInternalBarcodePolicy`),
+  allocated from the per-month `BarcodeNumberCounters` row (`Period`, `LastNumber`
+  = last allocated, `LastUpdatedAtUtc`; capacity 999999/month, `Check`-enforced)
+  under an `sp_getapplock` `BarcodeNumber:YYYYMM` lock (Exclusive, transaction-owned,
+  `@LockTimeout=60000`; taken in C# **and** inside the single allocation batch),
+  with the counter update and `IsGenerated=1` insert in one transaction. Uniqueness
+  is guaranteed by `UQ_ProductBarcodes_Barcode_Generated` (`WHERE IsGenerated = 1`,
+  independent of `IsActive`; a generated code is a permanent
+  reservation, never reissued; `IsGenerated` is authoritative). Legacy
+  `S + yyMMdd + 5 digit` internal codes — `S + 11 digits`, `^S\d{11}$` —
+  are historical-only: backfilled as `IsGenerated`, kept reserved, never newly issued.
+  `Upgrade_25`'s own historical short-length escalating policy (`4→8` digits)
+  is superseded by `Upgrade_26`.
 
 See [docs/database/DATABASE_OVERVIEW.md](docs/database/DATABASE_OVERVIEW.md),
 [docs/database/ENTITY_RELATIONSHIPS.md](docs/database/ENTITY_RELATIONSHIPS.md) and
@@ -171,17 +184,18 @@ All scripts live in the repository root and run with `sqlcmd`, for example:
 | `Upgrade_11_BatchUnitCost.sql` | Older databases: `Batches.UnitCost` plus backfill. |
 | `Upgrade_12_StockCountCountedAt.sql` | Older databases: count-line snapshot columns and the open-count unique index. |
 | `Upgrade_13_StockCountPostedMovementId.sql` | Older databases: posting idempotency column and filtered movement index. |
+| `Upgrade_14_SystemLogsUserIdNullable.sql` | Older databases: `SystemLogs.UserId` becomes nullable (so rejected/system audit rows can be written); FK dropped and re-added. **No manual step** — also applied automatically at startup (`EnsureSchemaUpgradesAsync`). |
 | `Upgrade_15_UtcDefaults.sql` | Older databases: technical timestamp column defaults become UTC. **Not applied automatically at startup** — run it manually (see below). |
 | `Upgrade_16_DefaultCreditLimit.sql` | Older databases: one-time customer credit-limit backfill (`CreditLimit` 0/NULL → 1000), guarded by a `CreditLimitMigrationV1` marker in `Settings` — also applied automatically at startup. |
 | `Upgrade_17_CreditApprovals.sql` | Older databases: `CreditApprovals` table (manager approval for over-limit credit sales) — also applied automatically at startup. |
 | `Upgrade_18_CreditApprovalGrantPolicy.sql` | Older databases: strict grant policy for credit approvals — CHECK constraint that a granted approval must represent a real overrun of a **positive** limit (zero-limit prohibitions are never approvable); legacy violating `granted` rows transition to `burned` with audit records, no history deleted — also applied automatically at startup. |
-| `Upgrade_19_AnnualInvoiceNumbering.sql` | Older databases: annual per-type invoice numbering (`InvoiceNumberCounters`). |
+| `Upgrade_19_AnnualInvoiceNumbering.sql` | Older databases: annual invoice numbering (`InvoiceNumberCounters`, one counter per program year `NumberYear`); **one shared sequence across all four invoice types** `INV-YYYY-NNNNNN`, not per-type; `sp_getapplock` `Upgrade19InvoiceNumbering` + `InvoiceNumber:YYYY`; also applied automatically at startup. |
 | `Upgrade_20_ProductUnits.sql` | Older databases: `ProductUnits` table (multi-unit of measure). |
 | `Upgrade_21_TransactionUnitSnapshots.sql` | Older databases: unit snapshot columns on invoice/purchase/count lines. |
-| `Upgrade_22_QuantityColumnsDecimal.sql` | Older databases: quantity columns INT → DECIMAL(18,6). |
+| `Upgrade_22_QuantityColumnsDecimal.sql` | Older databases: quantity columns INT → DECIMAL(10,3) (fractional quantities); runs under `sp_getapplock` `Upgrade22QuantityColumns`. |
 | `Upgrade_23_ProductBarcodes.sql` | Older databases: `ProductBarcodes` table plus legacy `Products.Barcode` migration. |
 | `Upgrade_24_BarcodeUnitIntegrity.sql` | Older databases: composite FK so a barcode can only point at a unit of its own product. |
-| `Upgrade_25_InternalBarcodePolicy.sql` | Older databases: internal-barcode generation policy (`IsGenerated` permanent reservations + filtered unique generated-code index). |
+| `Upgrade_25_InternalBarcodePolicy.sql` | Older databases: internal-barcode generation policy — `IsGenerated` permanent reservations + filtered unique generated-code index `UQ_ProductBarcodes_Barcode_Generated`; legacy `S + yyMMdd + 5 digit` (`^S\d{11}$`, `S + 11 digits`) rows backfilled as generated. **Historical:** its own `4→8`-digit escalating allocation policy is superseded by `Upgrade_26`. |
 | `Upgrade_26_MonthlyBarcodeSequence.sql` | Older databases: monthly internal barcode sequence (`BarcodeNumberCounters` — one counter row per store-local month `YYYYMM`, capacity 999999, shared across all terminals). |
 
 In addition, the application applies idempotent schema upgrades automatically at
@@ -295,13 +309,13 @@ Sayl_POS/
 ├── Sayl_POS.slnx              # solution (XML format)
 ├── SaylDB.sql                 # full schema script (fresh installs only)
 ├── DataSeed.sql               # demo data (deletes existing data first)
-├── Upgrade_09..16_*.sql       # idempotent migration scripts
+├── Upgrade_09..26_*.sql       # idempotent migration scripts
 ├── Common/                    # shared contracts (net10.0)
 │   ├── DTOs/                  #   request models + view models
 │   ├── Enums/  Results/       #   enums, Result / Result<T>
 │   └── Utils/                 #   AppPermissions, ProgramClock, validation
 ├── Sayl_DataAccess/           # Sayl.Core project (net10.0)
-│   ├── Data/SaylDbContext.cs  #   EF Core model (24 DbSets)
+│   ├── Data/SaylDbContext.cs  #   EF Core model (29 DbSets)
 │   ├── Models/                #   entities
 │   └── Services/              #   23 registered services + static helpers
 ├── DependencyInjection/       # AddSaylServices registration (net10.0)
@@ -344,10 +358,16 @@ solution and not referenced by the application.
   state-changing service operation independently verifies the actor's role bitmask,
   so UI visibility is never the enforcement point (see the actor-identity limitation
   below).
-- **UTC + fixed-offset program day.** Transactional timestamps are stored in UTC
-  (`DateTime.UtcNow`, `GETUTCDATE()`); the "shop day" used by reports, FEFO expiry,
-  and fiscal boundaries is UTC + 3 (`Common.Utils.ProgramClock`), deliberately not
-  the machine's local time zone.
+- **UTC storage + store-local program day (no fixed offset).** Transactional
+  timestamps are stored in UTC; server-captured stamps use `SYSUTCDATETIME()`
+  (`clsStoreClockService.GetUtcNowAsync`, schema `SYSUTCDATETIME()` defaults;
+  `DateTime.UtcNow` for EF client-side stamps; legacy raw-SQL uses `GETUTCDATE()`,
+  same UTC clock; never `GETDATE()`). The "shop day" used by reports, FEFO expiry,
+  and fiscal boundaries is **store-local**, derived from the stored store timezone
+  `StoreTimeZoneId` via `Common.Utils.ProgramClock` + `clsStoreClockService` —
+  **not UTC + 3, no fixed offset**, not the machine's local time zone; the shop day
+  is fail-closed before store-clock startup. (Historical: earlier versions used a
+  fixed `UTC + 3`.)
 - **App locks and CAS updates.** Cross-request serialization uses
   `sp_getapplock` (stock-count open/post); state transitions use conditional
   UPDATEs that succeed only from the expected previous state.
@@ -404,7 +424,8 @@ Detailed technical documentation lives in `docs/`:
 Contributions are welcome. Before writing code, read
 [Agent.md](Agent.md) — it defines the architecture rules for this repository
 (single-layer services, `Result` pattern, permission checks at the service boundary,
-UTC+3 program-day convention) and the working rules agents and contributors are
+store-local program-day convention — `ProgramClock`/`clsStoreClockService` reading
+`StoreTimeZoneId`, no fixed UTC+3, `SYSUTCDATETIME()`) and the working rules agents and contributors are
 expected to follow: no unnecessary layers, no unrelated refactoring, no weakening of
 tests to make builds pass, and documentation updates whenever architecture or
 behavior changes. When a change requires a database modification, propose the schema
