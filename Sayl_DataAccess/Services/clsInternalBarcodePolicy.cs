@@ -87,10 +87,14 @@ public static class clsInternalBarcodePolicy
     }
 
     /// <summary>هل الرمز من توليد الإرث الأقدم (S + yyMMdd + 5 أرقام = 12
-    /// خانة تبدأ بـ S)؟ قاعدة دقيقة لا تخمين: هذا وحده نمط المولّد القديم.
-    /// الرموز الشهرية الجديدة أرقام خالصة فلا تختلط به أبدًا، ورموز
-    /// المصانع (EAN أرقام خالصة) لا تُصنَّف داخليًا بالخطأ. يبقى لأجل
-    /// الاختبارات والتدقيق — التصنيف المخزَّن (IsGenerated) هو السلطة.</summary>
+    /// خانة)؟ المعيار الصارم نفسه في SQL (Upgrade_25 preflight/backfill):
+    /// S كبيرة و11 رقمًا ASCII فقط (Ordinal — لا s صغيرة ولا أرقام علوية)،
+    /// وتاريخ yyMMdd صالح على قرن 2000..2099 (نفس TRY_CONVERT بصيغة 112
+    /// مع بادئة '20'). المولّد القديم كان يكتب تاريخ المتجر الصالح دائمًا،
+    /// فالتاريخ المستحيل ليس إرثيًا. الرموز الشهرية الجديدة أرقام خالصة
+    /// فلا تختلط به أبدًا، ورموز المصانع (EAN أرقام خالصة) لا تُصنَّف
+    /// داخليًا بالخطأ. يبقى لأجل الاختبارات والتدقيق — التصنيف المخزَّن
+    /// (IsGenerated) هو السلطة.</summary>
     public static bool IsLegacyInternalCode(string? barcode)
     {
         if (string.IsNullOrEmpty(barcode) || barcode.Length != 12 || barcode[0] != 'S')
@@ -98,6 +102,12 @@ public static class clsInternalBarcodePolicy
         for (int i = 1; i < 12; i++)
             if (barcode[i] < '0' || barcode[i] > '9')
                 return false;
-        return true;
+
+        // نفس فحص SQL: '20' + yyMMdd بصيغة 112 (yyyyMMdd) — فسنة 99 تعني
+        // 2099 لا 1999 (فرق قاعدة السنة الكبيسة بين 2000 و1900)، ومطابقة تامة
+        // ترفض الشهر 13 واليوم 30 في شباط.
+        return DateTime.TryParseExact(
+            "20" + barcode.Substring(1, 6), "yyyyMMdd",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
     }
 }
