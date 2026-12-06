@@ -265,13 +265,19 @@ WHERE p.Barcode IS NOT NULL
                   WHERE b.ProductId = p.ProductId AND b.Barcode = LTRIM(RTRIM(p.Barcode)))
 
 /* ═══ Upgrade_25: عمود IsGenerated + الفهرس المُرشَّح (تاريخيًا؛ السياسة الحالية Upgrade_26 رمز 12 خانة YYYYMMNNNNNN) ═══
-   العمود IsGenerated (علم الحجز الدائم) + backfill الإرث بنمط S الدقيق
-   (S + 11 خانة رقمية = 12 خانة — لا يُصنَّف رمز مصانع رقمي داخليًا بالخطأ)
+   العمود IsGenerated (علم الحجز الدائم) + backfill الإرث بالمعيار الصارم:
+   12 خانة، S كبيرة، 11 رقمًا ASCII فقط تحت Latin1_General_BIN2 (لا s
+   صغيرة ولا أرقام علوية)، وتاريخ yyMMdd صالح (المولّد القديم كان
+   S + yyMMdd + 5 أرقام بتاريخ متجر صالح) — لا يُصنَّف رمز مصانع رقمي
+   ولا شبيه خارجي داخليًا بالخطأ
    + الفهرس الفريد
    المُرشَّح (WHERE IsGenerated = 1 بلا شرط الحالة: المعطَّل محجوز أيضًا)
    + فهرس البحث (فحص «هل الرمز مشغول؟» في حلقة التخصيص seek لا scan).
-   preflight أزواج الإرث المتطابقة (المولّد القديم كان يمنع تكرار النشط
-   فقط): إجهاض صاخب قبل أي تغيير بدل فشل «مفتاح مكرر» نصف طريق.
+   preflight التكرار داخل مجموعة «سيصير مولَّدًا» كاملة (الموسومة +
+   المرشَّحة): المولّد القديم كان يمنع تكرار النشط فقط، والفهرس الجديد
+   يقارن بترتيب القاعدة غير الحساس لحالة الأحرف — إجهاض صاخب قبل أي
+   تغيير بدل فشل «مفتاح مكرر» نصف طريق، وبلا إجهاض على شبيه خارجي غير
+   موسوم لن يدخل الفهرس.
    مقصودًا بعد ترحيل الإرث أعلاه: صفوف S المُرحَّلة طازجًا تدخل الفحص
    والموسمة والفهرس في نفس الدفعة — لا إرثي غير موسوم يبقى خلفها.
    كل خطوة بحارس مستوى كائن/عمود مستقل — إعادة التشغيل لا تُكرر شيئًا. */
@@ -289,25 +295,27 @@ IF OBJECT_ID(N'dbo.ProductBarcodes', N'U') IS NOT NULL
                      AND object_id = OBJECT_ID(N'dbo.ProductBarcodes'))
 BEGIN
     DECLARE @genConflicts nvarchar(max) = N'';
+    ;WITH GeneratedSet AS (
+        SELECT b.ProductBarcodeId, b.Barcode
+        FROM dbo.ProductBarcodes b
+        WHERE b.IsGenerated = 1
+           OR (b.IsGenerated = 0
+               AND LEN(b.Barcode) = 12
+               AND b.Barcode COLLATE Latin1_General_BIN2 LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+               AND TRY_CONVERT(date, N'20' + SUBSTRING(b.Barcode, 2, 6), 112) IS NOT NULL)
+    )
     SELECT @genConflicts = @genConflicts
         + CASE WHEN @genConflicts = N'' THEN N'' ELSE N'; ' END
-        + N'''' + b.Barcode + N''': #' + CAST(b.ProductBarcodeId AS nvarchar(20))
-    FROM dbo.ProductBarcodes b
-    WHERE b.IsGenerated = 0
-      AND LEN(b.Barcode) = 12
-      AND b.Barcode LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-      AND EXISTS (
-          SELECT 1 FROM dbo.ProductBarcodes b2
-          WHERE b2.Barcode = b.Barcode
-            AND b2.ProductBarcodeId <> b.ProductBarcodeId
-            AND b2.ProductBarcodeId > b.ProductBarcodeId -- كل زوج مرة واحدة
-            AND (b2.IsGenerated = 1
-                 OR (LEN(b2.Barcode) = 12
-                     AND b2.Barcode LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]')));
+        + N'''' + g.Barcode + N''': #' + CAST(g.ProductBarcodeId AS nvarchar(20))
+        + N' = #' + CAST(g2.ProductBarcodeId AS nvarchar(20))
+    FROM GeneratedSet g
+    JOIN GeneratedSet g2
+        ON g2.Barcode = g.Barcode -- ترتيب العمود = ترتيب الفهرس الفريد
+       AND g2.ProductBarcodeId > g.ProductBarcodeId; -- كل زوج مرة واحدة
     IF @genConflicts <> N''
     BEGIN
         DECLARE @genMsg nvarchar(2048) =
-            N'Upgrade_25: صفان إرثيان بنفس رمز S الداخلي (واحد منهما معطَّل على الأرجح) — الفهرس الفريد الجديد للرموز الداخلية كان سيفشل بمفتاح مكرر. حسم الصف الصحيح قرار يدوي (لا اختيار صامت): ' + @genConflicts;
+            N'Upgrade_25: صفان داخل مجموعة الرموز المولَّدة (موسومة أو مرشَّحة للوسم) بنفس الرمز — الفهرس الفريد الجديد يقارن بترتيب القاعدة غير الحساس لحالة الأحرف وكان سيفشل بمفتاح مكرر. حسم الصف الصحيح قرار يدوي (لا اختيار صامت): ' + @genConflicts;
         THROW 51025, @genMsg, 1;
     END;
 
@@ -315,7 +323,8 @@ BEGIN
     SET IsGenerated = 1
     WHERE IsGenerated = 0
       AND LEN(Barcode) = 12
-      AND Barcode LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]';
+      AND Barcode COLLATE Latin1_General_BIN2 LIKE N'S[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+      AND TRY_CONVERT(date, N'20' + SUBSTRING(Barcode, 2, 6), 112) IS NOT NULL;
 
     CREATE UNIQUE INDEX UQ_ProductBarcodes_Barcode_Generated
         ON dbo.ProductBarcodes(Barcode)
@@ -1020,6 +1029,60 @@ END";
             }
         }
 
+        // ═══ التزامن: قفل تطبيقي مسمّى لكل قيمة باركود (مسار المولَّد + المسارات اليدوية) ═══
+        // مسار التوليد الداخلي كان يقفل فترة الشهر وحدها، والمسارات اليدوية
+        // (إضافة/تنشيط/تعديل/إنشاء منتج) لا تقفل شيئًا على القيمة نفسها — فبين
+        // فحص المولّد لتسلسل حر وإدراجه يمكن لطرفية يدوية أن تُدخل القيمة نفسها
+        // (ثم تُعطّلها) فينجو الإدراج المولَّد من فهرسي التفرّد المُرشَّحين
+        // (UQ_Active يرى النشط، UQ_Generated يرى المولَّد) ويبقى للقيمة صفان.
+        // المورد الواحد 'BarcodeValue:' + القيمة يجمعهما: نمط
+        // clsProductBaseUnitLock (sp_getapplock بمالك المعاملة، ينطلق تلقائيًا
+        // عند الالتزام/التراجع حتى مع سقوط الاتصال).
+        // ترتيب الأقفال ضد التعادل: المولّد يقفل الشهر أولًا ثم القيمة، والمسار
+        // اليدوي يقفل القيمة (ثم قفل وحدة الأساس حيث كان قائمًا في التسمية).
+        private const int BarcodeValueLockTimeoutMs = 60000;
+
+        // مهلة أمر ADO يجب أن تتجاوز مهلة القفل: CommandTimeout الافتراضي 30 ثانية
+        // كان يُبطل الأمر قبل أن تنضج مهلة sp_getapplock (60 ثانية) فتخرج رسالة
+        // فشل عامة بدل رسالة الازدحام الصريحة المبنية على lockResult < 0.
+        // القيمة 65 تترك للقفل 60 ثانية كاملة ثم هامشًا للمعالجة.
+        private const int BarcodeLockCommandTimeoutSeconds = 65;
+
+        /// <summary>مورد القفل الموحَّد لقيمة الباركود. عمود Barcode يُقارن بترتيب
+        /// القاعدة (غير حساس لحالة الأحرف في التركيب القياسي) بينما sp_getapplock
+        /// يقارن المورد ثنائيًا — يُوحَّد النص كبيرًا كي يكون abc/ABC قفلًا واحدًا.
+        /// الزيادة في القفل آمنة دائمًا: تُسلسل ما قد تتساوى عليه القاعدة.</summary>
+        private static string BarcodeValueLockResource(string barcode)
+            => "BarcodeValue:" + barcode.ToUpperInvariant();
+
+        /// <summary>قسط قفل المعاملة على قيمة باركود (Exclusive). يُنادى بعد
+        /// BeginTransaction حصرًا؛ يعيد رمز sp_getapplock (>= 0 نجاح، -3 ضحية
+        /// تعادل، -1 مهلة...). المستدعي يقرر: المسار اليدوي يرفض، والمولّد يعيد
+        /// المحاولة على -3 ضمن maxAttempts.</summary>
+        private async Task<int> AcquireBarcodeValueLockAsync(string barcode)
+        {
+            var conn = (Microsoft.Data.SqlClient.SqlConnection)_dbContext.Database.GetDbConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = (Microsoft.Data.SqlClient.SqlTransaction)_dbContext.Database.CurrentTransaction!.GetDbTransaction();
+            // أطول من مهلة القفل كي يحكم sp_getapplock النتيجة (lockResult < 0)
+            // برسالة الازدحام، لا CommandTimeout برسالة عامة.
+            cmd.CommandTimeout = BarcodeLockCommandTimeoutSeconds;
+            cmd.CommandText = "DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource = @res, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = "
+                + BarcodeValueLockTimeoutMs + "; SELECT @r";
+            cmd.Parameters.Add("@res", System.Data.SqlDbType.NVarChar, 255).Value = BarcodeValueLockResource(barcode);
+            return (int)(await cmd.ExecuteScalarAsync())!;
+        }
+
+        /// <summary>كل صفوف القيمة بأي حالة/منتج/وحدة (الإشغال التاريخي) مقروءة من
+        /// القاعدة داخل معاملة القفل. AsNoTracking: الحقيقة المخزَّنة لا حالة
+        /// متتبِّع قديمة التُقطت قبل القفل.</summary>
+        private async Task<List<ProductBarcode>> GetBarcodeOccupancyAsync(string barcode)
+            => await _dbContext.ProductBarcodes
+                .AsNoTracking()
+                .Where(b => b.Barcode == barcode)
+                .OrderBy(b => b.ProductBarcodeId)
+                .ToListAsync();
+
         /// <summary>هل الاستثناء قتل تعادل SQL (1205)؟ قد يقع بين جيلين متوازيين
         /// لنفس المنتج (كلاهما يدرج ثم يقرأ مدى صفوف المنتج لتحديث المرآة) —
         /// الضحية تعيد محاولتها كاملة بعد التراجع بدل فشل كاذب أمام المستخدم.</summary>
@@ -1100,6 +1163,28 @@ END";
             await using var transaction = await _dbContext.Database.BeginTransactionAsync();
             try
             {
+                // القفل على القيمة ثم إعادة الفحص الموثوقة داخل المعاملة: الفحص
+                // المسبق أعلاه خارجها استشاري فقط (سباق بينه وبين الإدراج).
+                int valueLock = await AcquireBarcodeValueLockAsync(code);
+                if (valueLock < 0)
+                {
+                    await SafeRollbackAsync(transaction);
+                    return Result<int>.Fail("ازدحام في العمليات على الباركود نفسه — أعد المحاولة بعد لحظات.");
+                }
+
+                // الإشغال التاريخي بأي حالة/منتج/وحدة: المولَّد محجوز دائمًا
+                // (حتى المعطَّل)، والنشط على أي منتج ممنوع، وأي صف على المنتج
+                // نفسه ممنوع (الفريد المركّب). اليدوي المعطَّل على منتج آخر وحده
+                // يبقى تاريخًا مسموحًا.
+                var occupancy = await GetBarcodeOccupancyAsync(code);
+                if (occupancy.Any(b => b.IsGenerated)
+                    || occupancy.Any(b => b.IsActive)
+                    || occupancy.Any(b => b.ProductId == productId))
+                {
+                    await SafeRollbackAsync(transaction);
+                    return Result<int>.Fail("الباركود مستخدم لمنتج آخر.");
+                }
+
                 var row = new ProductBarcode
                 {
                     ProductId = productId,
@@ -1288,6 +1373,29 @@ END";
             await using var transaction = await _dbContext.Database.BeginTransactionAsync();
             try
             {
+                if (isActive)
+                {
+                    // التنشيط وحده يكتب القيمة: القفل ثم إعادة الفحص الموثوقة
+                    // (الفحص المسبق أعلاه خارج المعاملة استشاري فقط).
+                    int valueLock = await AcquireBarcodeValueLockAsync(row.Barcode);
+                    if (valueLock < 0)
+                    {
+                        await SafeRollbackAsync(transaction);
+                        return Result.Fail("ازدحام في العمليات على الباركود نفسه — أعد المحاولة بعد لحظات.");
+                    }
+
+                    // أي صف آخر للقيمة: مولَّد (بأي حالة — محجوز دائمًا)، أو نشط
+                    // على أي منتج، أو على المنتج نفسه (بأي حالة). اليدوي المعطَّل
+                    // على منتج آخر يبقى مسموحًا كما كان.
+                    var occupancy = await GetBarcodeOccupancyAsync(row.Barcode);
+                    if (occupancy.Any(b => b.ProductBarcodeId != row.ProductBarcodeId
+                                           && (b.IsGenerated || b.IsActive || b.ProductId == row.ProductId)))
+                    {
+                        await SafeRollbackAsync(transaction);
+                        return Result.Fail("الباركود مستخدم لمنتج آخر.");
+                    }
+                }
+
                 row.IsActive = isActive;
 
                 // تدقيق النجاح (نمط DeactivateProductUnitAsync) — يُلتزم مع المعاملة
@@ -1417,6 +1525,9 @@ END";
                     using (var cmd = allocConn.CreateCommand())
                     {
                         cmd.Transaction = (Microsoft.Data.SqlClient.SqlTransaction)_dbContext.Database.CurrentTransaction!.GetDbTransaction();
+                        // أطول من مهلة القفل (60 ثانية) كي يحكم sp_getapplock النتيجة
+                        // (lockResult < 0) برسالة الازدحام، لا CommandTimeout برسالة عامة.
+                        cmd.CommandTimeout = BarcodeLockCommandTimeoutSeconds;
                         cmd.CommandText = "DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource = @res, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 60000; SELECT @r";
                         cmd.Parameters.Add("@res", System.Data.SqlDbType.NVarChar, 64).Value = "BarcodeNumber:" + period;
                         lockResult = (int)(await cmd.ExecuteScalarAsync())!;
@@ -1461,6 +1572,8 @@ END";
                     using (var cmd = allocConn.CreateCommand())
                     {
                         cmd.Transaction = (Microsoft.Data.SqlClient.SqlTransaction)_dbContext.Database.CurrentTransaction!.GetDbTransaction();
+                        // نفس السبب: مهلة القفل الداخلي 60 ثانية يجب أن تسبق مهلة الأمر.
+                        cmd.CommandTimeout = BarcodeLockCommandTimeoutSeconds;
                         cmd.CommandText = @"
 DECLARE @lock int;
 EXEC @lock = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
@@ -1527,6 +1640,39 @@ SELECT CAST(@seq AS bigint) AS Value;";
                         await SafeRollbackAsync(transaction);
                         _dbContext.ChangeTracker.Clear();
                         return Result<int>.Fail("الباركود يحتوي محارف غير مدعومة — " + clsBarcodeCharset.RequirementDescription);
+                    }
+
+                    // ── قفل القيمة: بعد قفل الشهر وقبل الإدراج ──
+                    // المسارات اليدوية تقسط المورد نفسه، فلا يمكن أن تُدخل القيمة
+                    // المختارة بين مسح دفعة العدّاد أعلاه وإدراجنا.
+                    int valueLock = await AcquireBarcodeValueLockAsync(code);
+                    if (valueLock == -3)
+                    {
+                        await SafeRollbackAsync(transaction);
+                        _dbContext.ChangeTracker.Clear();
+                        continue; // ضحية تعادل — معاملة وقفل جديدان
+                    }
+                    if (valueLock < 0)
+                    {
+                        await SafeRollbackAsync(transaction);
+                        _dbContext.ChangeTracker.Clear();
+                        await clsAudit.LogRejectedAsync(_dbContext, actorUserId, "GenerateInternalBarcodeLocked",
+                            $"توليد باركود داخلي للمنتج رقم {productId}: تعذّر قسط قفل القيمة '{code}'.");
+                        return Result<int>.Fail("تعذر قسط قفل تخصيص الباركود (طرفية أخرى قيد التوليد) — أعد المحاولة.");
+                    }
+
+                    // إعادة فحص الإشغال التاريخي تحت قفل القيمة: مسار يدوي (أو
+                    // كتابة خام قديمة) قد يكون أدرج القيمة بعد مسح دفعة العدّاد.
+                    bool occupied = await _dbContext.ProductBarcodes
+                        .AsNoTracking()
+                        .AnyAsync(b => b.Barcode == code);
+                    if (occupied)
+                    {
+                        // القيمة استُهلكت في نافذة السباق: تُهجر المحاولة كاملة
+                        // (العدّاد يتراجع معها) والتالية تختار تسلسلًا غيرها.
+                        await SafeRollbackAsync(transaction);
+                        _dbContext.ChangeTracker.Clear();
+                        continue;
                     }
 
                     var row = new ProductBarcode
@@ -2048,6 +2194,27 @@ SELECT CAST(@seq AS bigint) AS Value;";
             using var transaction = await _dbContext.Database.BeginTransactionAsync();
             try
             {
+                // القفل على القيمة ثم إعادة الفحص الموثوقة داخل المعاملة: الفحص
+                // المسبق أعلاه خارجها استشاري فقط (سباق بينه وبين الإدراج).
+                if (newBarcode != null)
+                {
+                    int valueLock = await AcquireBarcodeValueLockAsync(newBarcode);
+                    if (valueLock < 0)
+                    {
+                        await SafeRollbackAsync(transaction);
+                        return Result<int>.Fail("ازدحام في العمليات على الباركود نفسه — أعد المحاولة بعد لحظات.");
+                    }
+
+                    bool occupied = await _dbContext.ProductBarcodes
+                        .AsNoTracking()
+                        .AnyAsync(b => b.Barcode == newBarcode);
+                    if (occupied)
+                    {
+                        await SafeRollbackAsync(transaction);
+                        return Result<int>.Fail("الباركود مستخدم لمنتج آخر.");
+                    }
+                }
+
                 // لقطة SQL واحدة للعملية (Task 2): المنتج والمخزون الابتدائي لحظة واحدة
                 DateTime nowUtc = await _storeClock.GetUtcNowAsync(_dbContext);
 
@@ -2128,6 +2295,88 @@ SELECT CAST(@seq AS bigint) AS Value;";
             }
         }
 
+        /// <summary>تغييرات فرع الباركود المعلقة في المتتبع (صف أُعيد تنشيطه
+        /// وحالته الأصلية، وصف أُضيف) — يسترجعها المتدعي بدقة عند أي فشل لاحق
+        /// بدل مسح متتبع السياق كله فيُفقد عمل غيره المعلق.</summary>
+        private sealed class BarcodeUpdateState
+        {
+            public ProductBarcode? ReactivatedRow { get; set; }
+            public bool ReactivatedRowWasActive { get; set; }
+            public ProductBarcode? AddedRow { get; set; }
+        }
+
+        /// <summary>فرع الباركود في UpdateProductAsync: يُنادى داخل معاملة تحمل
+        /// قفل القيمة حصرًا، فيفحص الإشغال التاريخي الموثوق ثم يجهّز الصف
+        /// (إدراج جديد أو إعادة تنشيط) والمرآة في المتتبع؛ الحفظة الأخيرة في
+        /// المتدٍّع تلتزم الكل ذريًّا. يعيد رسالة الرفض أو null عند النجاح.
+        /// أي صف آخر للقيمة يمنع (سلوك الفرع القائم: صف على منتج آخر يمنع ولو
+        /// كان معطَّلًا) — والصف المعطَّل للمنتج نفسه يُعاد تنشيطه بوحدته المحفوظة.
+        /// كل تعديل في المتتبع يُسجَّل في state كي يُسترجع عند فشل لاحق.</summary>
+        private async Task<string?> ApplyBarcodeUpdateAsync(Product product, string updateBarcode, BarcodeUpdateState state)
+        {
+            var sameCodeRow = await _dbContext.ProductBarcodes
+                .FirstOrDefaultAsync(b => b.ProductId == product.ProductId
+                                       && b.Barcode == updateBarcode);
+
+            var occupancy = await GetBarcodeOccupancyAsync(updateBarcode);
+            if (occupancy.Any(b => b.ProductBarcodeId != sameCodeRow?.ProductBarcodeId))
+                return "الباركود مستخدم لمنتج آخر.";
+
+            if (sameCodeRow == null)
+            {
+                // لا صف بهذا الرمز للمنتج: يُربط بوحدة الأساس الحالية —
+                // لا وحدات تُختلق (غياب صف الأساس خلل تكوين يُرفض)
+                var baseRow = await _dbContext.ProductUnits
+                    .FirstOrDefaultAsync(u => u.ProductId == product.ProductId && u.IsBase);
+                if (baseRow == null)
+                    return "وحدة الأساس مطلوبة للمنتجات المخزنية.";
+
+                var addedRow = new ProductBarcode
+                {
+                    ProductId = product.ProductId,
+                    ProductUnitId = baseRow.ProductUnitId,
+                    Barcode = updateBarcode,
+                    IsActive = true,
+                    CreatedAt = await _storeClock.GetUtcNowAsync(_dbContext)
+                };
+                _dbContext.ProductBarcodes.Add(addedRow);
+                state.AddedRow = addedRow;
+            }
+            else
+            {
+                // نشط: لا عمل (الرمز نفسه) — معطَّل: يُعاد تنشيطه بوحدته المحفوظة
+                state.ReactivatedRow = sameCodeRow;
+                state.ReactivatedRowWasActive = sameCodeRow.IsActive;
+                sameCodeRow.IsActive = true;
+            }
+
+            // المرآة: أدنى صف نشط (ترتيب الإنشاء) معتبرًا تغييرات هذا التحديث
+            // المعلقة في المتتبع — إعادة التنشيط لم تصل القاعدة بعد فالاستعلام
+            // وحده يخطئها، والصف المُضاف أعلى الهويات فلا يكون مصدر المرآة
+            // إلا إن خلا المنتج من أي صف نشط.
+            var activeRows = await _dbContext.ProductBarcodes
+                .Where(b => b.ProductId == product.ProductId && b.IsActive)
+                .OrderBy(b => b.ProductBarcodeId)
+                .Select(b => new { b.ProductBarcodeId, b.Barcode })
+                .ToListAsync();
+            int bestId = int.MaxValue;
+            string? mirror = null;
+            if (activeRows.Count > 0)
+            {
+                bestId = activeRows[0].ProductBarcodeId; // مرتبة تصاعديًا — الأول هو الأدنى
+                mirror = activeRows[0].Barcode;
+            }
+            if (sameCodeRow != null && sameCodeRow.IsActive && sameCodeRow.ProductBarcodeId < bestId)
+            {
+                bestId = sameCodeRow.ProductBarcodeId;
+                mirror = sameCodeRow.Barcode;
+            }
+            if (mirror == null)
+                mirror = updateBarcode; // الصف المُضاف هو الوحيد النشط للمنتج
+            product.Barcode = mirror;
+            return null;
+        }
+
         public async Task<Result> UpdateProductAsync(DtoProduct dtoProduct, int actorUserId = 0)
         {
             int actorRole = await GetUserRoleValueAsync(actorUserId);
@@ -2155,18 +2404,20 @@ SELECT CAST(@seq AS bigint) AS Value;";
                 && string.IsNullOrWhiteSpace(product.Unit))
                 return Result.Fail("وحدة الأساس مطلوبة للمنتجات المخزنية.");
 
+            // الاسم يُتحقق منه الآن ويُطبَّق مع بقية الحقول قبل الحفظة الأخيرة فقط:
+            // لا كيان متتبَّع يتغيّر قبل اجتياز بوابات الرفض (طول/محارف الباركود،
+            // النوع، المخزون) فلا تترك مسارات الفشل تعديلًا معلقًا يُحفظ لاحقًا.
+            string? newName = null;
             if (!string.IsNullOrWhiteSpace(dtoProduct.Name))
-                product.Name = clsValidation.ValidateString(dtoProduct.Name, "Name", 100);
+                newName = clsValidation.ValidateString(dtoProduct.Name, "Name", 100);
 
-            // المرحلة 7: فرع الباركود على الجدول الجديد — النص المطبَّع يُقارن
-            // بصفوف ProductBarcodes: نشط = لا عمل على الجدول (المرآة تُكتب،
-            // وقد تساوي الحالية)، معطَّل = يُعاد تنشيطه كما هو (إن كان مرتبطًا
-            // بوحدة غير أساسية تبقى وحدته كما هي عمدًا — لا تنكير وحدة
-            // بصمت: الوحدة التي يحلّ إليها الرمز جزء من معناه المحفوظ)،
-            // غير موجود = صف جديد مرتبط بوحدة الأساس الحالية للمنتج.
-            // فحص التكرار (نشط أو معطَّل على منتج آخر) برسالته نفسها، ثم
-            // صف المنتج/الباركود يُحفظون معًا في الحفظة الأخيرة ذريةً —
-            // الفهرس الفريد في القاعدة هو السلطة النهائية ضد السباق.
+            // المرحلة 7: فرع الباركود على الجدول الجديد (التفصيل داخل المعاملة
+            // تحت قفل القيمة أدناه): النص المطبَّع يُقارن بصفوف ProductBarcodes:
+            // نشط = لا عمل على الجدول (المرآة تُكتب وقد تساوي الحالية)، معطَّل =
+            // يُعاد تنشيطه كما هو (وحدته المحفوظة لا تُنكَّر بصمت)، غير موجود =
+            // صف جديد مرتبط بوحدة الأساس الحالية. الفحص الموثوق والتنشيط والإدراج
+            // وحساب المرآة كلها تحت قفل القيمة في المعاملة نفسها التي تحفظها،
+            // والفهرس الفريد في القاعدة يبقى السلطة النهائية ضد السباق.
             string? updateBarcode = NormalizeBarcode(dtoProduct.Barcode);
             if (updateBarcode != null)
             {
@@ -2177,66 +2428,6 @@ SELECT CAST(@seq AS bigint) AS Value;";
                 // ما يُطبع ويُمسح؛ المسار الحلّي متسامح عمدًا لرموز موجودة)
                 if (!clsBarcodeCharset.IsValidPrintableAscii(updateBarcode))
                     return Result.Fail("الباركود يحتوي محارف غير مدعومة — " + clsBarcodeCharset.RequirementDescription);
-
-                bool barcodeExists = await _dbContext.ProductBarcodes
-                    .AsNoTracking()
-                    .AnyAsync(b => b.Barcode == updateBarcode
-                                && b.ProductId != dtoProduct.ProductId);
-                if (barcodeExists)
-                    return Result.Fail("الباركود مستخدم لمنتج آخر.");
-
-                var sameCodeRow = await _dbContext.ProductBarcodes
-                    .FirstOrDefaultAsync(b => b.ProductId == dtoProduct.ProductId
-                                           && b.Barcode == updateBarcode);
-                if (sameCodeRow == null)
-                {
-                    // لا صف بهذا الرمز للمنتج: يُربط بوحدة الأساس الحالية —
-                    // لا وحدات تُختلق (غياب صف الأساس خلل تكوين يُرفض)
-                    var baseRow = await _dbContext.ProductUnits
-                        .FirstOrDefaultAsync(u => u.ProductId == product.ProductId && u.IsBase);
-                    if (baseRow == null)
-                        return Result.Fail("وحدة الأساس مطلوبة للمنتجات المخزنية.");
-
-                    _dbContext.ProductBarcodes.Add(new ProductBarcode
-                    {
-                        ProductId = product.ProductId,
-                        ProductUnitId = baseRow.ProductUnitId,
-                        Barcode = updateBarcode,
-                        IsActive = true,
-                        CreatedAt = await _storeClock.GetUtcNowAsync(_dbContext)
-                    });
-                }
-                else
-                {
-                    // نشط: لا عمل (الرمز نفسه) — معطَّل: يُعاد تنشيطه بوحدته المحفوظة
-                    sameCodeRow.IsActive = true;
-                }
-
-                // المرآة: أدنى صف نشط (ترتيب الإنشاء) معتبرًا تغييرات هذا التحديث
-                // المعلقة في المتتبع — إعادة التنشيط لم تصل القاعدة بعد فالاستعلام
-                // وحده يخطئها، والصف المُضاف أعلى الهويات فلا يكون مصدر المرآة
-                // إلا إن خلا المنتج من أي صف نشط. تُحفظ مع البقية في الحفظة
-                // الأخيرة (ذرية كالسلوك القائم: فشل لاحق يتراجع بالكامل).
-                var activeRows = await _dbContext.ProductBarcodes
-                    .Where(b => b.ProductId == product.ProductId && b.IsActive)
-                    .OrderBy(b => b.ProductBarcodeId)
-                    .Select(b => new { b.ProductBarcodeId, b.Barcode })
-                    .ToListAsync();
-                int bestId = int.MaxValue;
-                string? mirror = null;
-                if (activeRows.Count > 0)
-                {
-                    bestId = activeRows[0].ProductBarcodeId; // مرتبة تصاعديًا — الأول هو الأدنى
-                    mirror = activeRows[0].Barcode;
-                }
-                if (sameCodeRow != null && sameCodeRow.IsActive && sameCodeRow.ProductBarcodeId < bestId)
-                {
-                    bestId = sameCodeRow.ProductBarcodeId;
-                    mirror = sameCodeRow.Barcode;
-                }
-                if (mirror == null)
-                    mirror = updateBarcode; // الصف المُضاف هو الوحيد النشط للمنتج
-                product.Barcode = mirror;
             }
 
             // ── F4: التحقق من النوع/المخزون قبل فتح المعاملة والقفل ──
@@ -2248,11 +2439,7 @@ SELECT CAST(@seq AS bigint) AS Value;";
             if (!string.IsNullOrWhiteSpace(dtoProduct.Type))
             {
                 if (!ValidTypes.Contains(dtoProduct.Type.ToLower()))
-                {
-                    // لا معاملة مفتوحة بعد؛ مسح التغييرات غير المحفوظة (اسم/باركود...) لعدم حفظها
-                    _dbContext.ChangeTracker.Clear();
                     return Result.Fail("نوع المنتج غير صالح.");
-                }
 
                 newType = dtoProduct.Type.ToLower();
                 typeChanged = newType != product.Type;
@@ -2261,10 +2448,7 @@ SELECT CAST(@seq AS bigint) AS Value;";
                     bool hasStockData = await _dbContext.Inventories.AnyAsync(i => i.ProductId == product.ProductId);
                     bool hasBatches = await _dbContext.Batches.AnyAsync(b => b.ProductId == product.ProductId);
                     if (hasStockData || hasBatches)
-                    {
-                        _dbContext.ChangeTracker.Clear();
                         return Result.Fail("لا يمكن تغيير نوع المنتج لأنه مرتبط ببيانات مخزون.");
-                    }
                 }
             }
 
@@ -2273,15 +2457,58 @@ SELECT CAST(@seq AS bigint) AS Value;";
             // بمعاملة واحدة كما كانت ولا جزئية تُرتكب.
             // F4: renameTransaction دائمًا مُتراجَعًا عنها + مُغلقة على كل مسار
             // غير ملتزم (await using/try-finally + SafeRollbackAsync)؛ الملتزم فقط
-            // يتخطى التراجع. ChangeTracker مسح؛ product.Unit/baseUnit.Name غير
-            // المحفوظة مُسترجَعة عند التراجع.
+            // يتخطى التراجع. التغييرات غير المحفوظة (product.Unit/baseUnit.Name
+            // والاسم والمرآة وصف الباركود) مُسترجَعة عند التراجع بلا مسح المتتبع.
             IDbContextTransaction? renameTransaction = null;
             bool renameCommitted = false;
+            bool succeeded = false;
+            // لقطات الاسترجاع: كل ما قد تعدّله هذه العملية في المتتبع قبل الحفظة
+            // الأخيرة (اسم/مرآة/نوع/أسعار/وحدة/صف باركود) يُسترجع عند أي فشل
+            // بدل مسح المتتبع كله فيُفقد تغيير مشروع آخر معلق.
+            string originalName = product.Name;
+            string? originalProductBarcode = product.Barcode;
+            string originalType = product.Type;
+            decimal originalBasePrice = product.BasePrice;
+            decimal originalCostPrice = product.CostPrice;
+            decimal? originalReorderLevel = product.ReorderLevel;
             string? originalUnit = product.Unit;
             string? originalBaseUnitName = null;
             ProductUnit? renameBaseUnit = null;
+            var barcodeState = new BarcodeUpdateState();
+            bool unitRenameNeeded = !string.IsNullOrWhiteSpace(dtoProduct.Unit)
+                && product.Unit != dtoProduct.Unit.Trim();
             try
             {
+                // المعاملة الواحدة تحمل قفل القيمة (فرع الباركود) وقفل وحدة
+                // الأساس (فرع التسمية) وتُلزم حتى الحفظ الأخير: Serializable عند
+                // التسمية (سلوكها القائم) وReadCommitted لفرع الباركود وحده
+                // (قفله التطبيقي هو الحارس). ترتيب الأقفال: القيمة ثم وحدة
+                // الأساس (الباركود كان قبل التسمية) فلا دورة مع المولّد
+                // (الشهر ثم القيمة).
+                if (updateBarcode != null || unitRenameNeeded)
+                {
+                    renameTransaction = await _dbContext.Database.BeginTransactionAsync(
+                        unitRenameNeeded ? System.Data.IsolationLevel.Serializable
+                                         : System.Data.IsolationLevel.ReadCommitted);
+                }
+
+                if (updateBarcode != null)
+                {
+                    int valueLock = await AcquireBarcodeValueLockAsync(updateBarcode);
+                    if (valueLock < 0)
+                    {
+                        await SafeRollbackAsync(renameTransaction);
+                        return Result.Fail("ازدحام في العمليات على الباركود نفسه — أعد المحاولة بعد لحظات.");
+                    }
+
+                    string? barcodeError = await ApplyBarcodeUpdateAsync(product, updateBarcode, barcodeState);
+                    if (barcodeError != null)
+                    {
+                        await SafeRollbackAsync(renameTransaction);
+                        return Result.Fail(barcodeError);
+                    }
+                }
+
                 if (!string.IsNullOrWhiteSpace(dtoProduct.Unit))
                 {
                     string newUnitName = dtoProduct.Unit.Trim();
@@ -2290,8 +2517,7 @@ SELECT CAST(@seq AS bigint) AS Value;";
                     if (nameChanged)
                     {
                         // الالتزام الذري لفحص-التسمية: Serializable + قفل تطبيقي لكل منتج (sp_getapplock Exclusive بمالك المعاملة، نمط clsPayrollService) — نطاقات Serializable وحدها لا تُغلق «لا صفوف» فيدرج كاتب حركات صفًا بوحدة الأساس القديمة بين الفحص والالتزام، والقفل المسمّى المشترك على جهة الكاتب (نمط clsProductBaseUnitLock) يمنع ذلك دون تجميع منتجات غير مرتبطة.
-                        renameTransaction = await _dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
-
+                        // (المعاملة مفتوحة أعلاه بـSerializable لهذا الفرع.)
                         string? lockError = await clsProductBaseUnitLock.AcquireExclusiveAsync(_dbContext, product.ProductId);
                         if (lockError != null)
                         {
@@ -2360,6 +2586,11 @@ SELECT CAST(@seq AS bigint) AS Value;";
                 if (dtoProduct.ReorderLevel.HasValue)
                     product.ReorderLevel = dtoProduct.ReorderLevel.Value;
 
+                // الاسم آخرًا مع بقية الحقول: كل بوابات الرفض اجتُيزت ولا معاملة
+                // تُرتكب جزئيًا (الفشل هنا يسترجع اللقطات في finally).
+                if (newName != null)
+                    product.Name = newName;
+
                 await _dbContext.SaveChangesAsync();
 
                 // ربط التسمية: الحفظ أعلاه يشمل الوحدة والمرآة وبقية الحقول معًا
@@ -2371,6 +2602,7 @@ SELECT CAST(@seq AS bigint) AS Value;";
                     renameCommitted = true;
                 }
 
+                succeeded = true;
                 return Result.Ok("تم تحديث المنتج بنجاح.");
             }
             catch (DbUpdateException ex) when (IsBarcodeUniqueViolation(ex))
@@ -2380,25 +2612,38 @@ SELECT CAST(@seq AS bigint) AS Value;";
                 // بلا هذا القنط يستثمر الاستثناء الخام من معالج الواجهة (async
                 // void) فيسقط التطبيق؛ نتراجع عن المعاملة المفتوحة (إن كانت
                 // معاملة التسمية قائمة) ونُرجع رسالة التكرار الودّية نفسها.
+                // الاسترجاع الدقيق في finally (لا مسح للمتتبع كله).
                 await SafeRollbackAsync(renameTransaction);
-                _dbContext.ChangeTracker.Clear();
                 return Result.Fail("الباركود مستخدم لمنتج آخر.");
             }
             finally
             {
-                // F4: تراجع عن كل مسار غير ملتزم + استرجاع + مسح + إغلاق (لا Rollback بعد Commit ناجح)
+                // Finding 2 + F4: كل مسار غير ملتزم يُسترجع فيه ما عدّلته هذه
+                // العملية فقط (اسم/مرآة/نوع/أسعار/وحدة/صف باركود) بدل مسح
+                // المتتبع كله: لا يُحفظ مرفوض لاحقًا، ولا يُفقد تغيير مشروع آخر
+                // معلق في السياق نفسه.
+                if (!succeeded)
+                {
+                    product.Name = originalName;
+                    product.Barcode = originalProductBarcode;
+                    product.Type = originalType;
+                    product.BasePrice = originalBasePrice;
+                    product.CostPrice = originalCostPrice;
+                    product.ReorderLevel = originalReorderLevel;
+                    product.Unit = originalUnit;
+                    if (renameBaseUnit != null)
+                        renameBaseUnit.Name = originalBaseUnitName;
+                    if (barcodeState.ReactivatedRow != null)
+                        barcodeState.ReactivatedRow.IsActive = barcodeState.ReactivatedRowWasActive;
+                    if (barcodeState.AddedRow != null)
+                        _dbContext.Entry(barcodeState.AddedRow).State = EntityState.Detached;
+                }
+
+                // لا Rollback بعد Commit ناجح
                 if (renameTransaction != null)
                 {
                     if (!renameCommitted)
-                    {
-                        // إعادة المتتبع غير المحفوظ + استرجاع product.Unit/baseUnit.Name
-                        product.Unit = originalUnit;
-                        if (renameBaseUnit != null)
-                            renameBaseUnit.Name = originalBaseUnitName;
                         await SafeRollbackAsync(renameTransaction);
-                        _dbContext.ChangeTracker.Clear();
-                    }
-
                     await renameTransaction.DisposeAsync();
                 }
             }
