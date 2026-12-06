@@ -73,7 +73,7 @@ Source: "staging\database\Upgrade_21_TransactionUnitSnapshots.sql"; DestDir: "{a
 Source: "staging\database\Upgrade_22_QuantityColumnsDecimal.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
 Source: "staging\database\Upgrade_23_ProductBarcodes.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
 Source: "staging\database\Upgrade_24_BarcodeUnitIntegrity.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
-Source: "staging\database\Upgrade_25_InternalBarcodePolicy.sql"; DestDir: "{app}\Database";
+Source: "staging\database\Upgrade_25_InternalBarcodePolicy.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
 Source: "staging\database\Upgrade_26_MonthlyBarcodeSequence.sql"; DestDir: "{app}\Database"; Flags: ignoreversion
 Source: "staging\database\xml\*"; DestDir: "{app}\Database\xml"; Flags: ignoreversion
 Source: "staging\redist\SQLEXPR_x64_ENU.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall ignoreversion
