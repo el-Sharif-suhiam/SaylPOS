@@ -94,10 +94,13 @@ All backend services are implemented. Remaining work is listed in TASK.md.
   `SYSUTCDATETIME()`, `@LockTimeout=60000`, `@LockOwner='Transaction'`; lock taken
   in C# + inside the SQL batch; counter update + `IsGenerated=1` insert one
   transaction; rollback rolls back counter; capacity 999999/month, explicit error;
-  **store-local `YYYYMM`, not UTC+3**; `BarcodeNumber:YYYYMM`); **legacy `S + yyMMdd + 5 digit`** (`S + 11 digits`,
-  `^S\d{11}$`, `clsInternalBarcodePolicy.IsLegacyInternalCode`, `IsGenerated`)
-  historical-only, backfilled `IsGenerated`, reserved, never reissued; **`Upgrade_25`
-  `4→8`-digit policy historical, superseded by `Upgrade_26`**).
+  **store-local `YYYYMM`, not UTC+3**; `BarcodeNumber:YYYYMM`); **legacy `S + yyMMdd + 5 digit`**
+  (historical shape `^S\d{11}$`, 12 chars; strict classification = uppercase ASCII
+  `S` + 11 ASCII digits under binary collation + valid `yyMMdd` date,
+  `clsInternalBarcodePolicy.IsLegacyInternalCode`; `IsGenerated` stored metadata
+  remains authoritative) historical-only, backfilled `IsGenerated` only when strict,
+  reserved, never reissued; **`Upgrade_25` `4→8`-digit policy historical, superseded
+  by `Upgrade_26`**).
 - `Expenses`, `POSSessions`, `CashMovements`, `Settings` (key/value, incl.
   `FiscalYearStart`/`FiscalYearClosedOn`/`TaxPercent`/`DefaultCreditLimit`),
   `SystemLogs` (audit), `CreditApprovals` (one manager approval per over-limit
